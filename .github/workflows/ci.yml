@@ -23,6 +23,19 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+      # 独立仓库后 contracts / id 是同级 path 依赖，CI 需显式拉取
+      - name: 拉取契约与身份 crate（path 依赖）
+        uses: actions/checkout@v4
+        with:
+          repository: gqxx408/drafftink-contracts
+          path: ../drafftink-contracts
+          fetch-depth: 1
+      - uses: actions/checkout@v4
+        with:
+          repository: gqxx408/drafftink-id
+          path: ../drafftink-id
+          fetch-depth: 1
+
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
@@ -53,6 +66,19 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+      # 独立仓库后 contracts / id 是同级 path 依赖，CI 需显式拉取
+      - name: 拉取契约与身份 crate（path 依赖）
+        uses: actions/checkout@v4
+        with:
+          repository: gqxx408/drafftink-contracts
+          path: ../drafftink-contracts
+          fetch-depth: 1
+      - uses: actions/checkout@v4
+        with:
+          repository: gqxx408/drafftink-id
+          path: ../drafftink-id
+          fetch-depth: 1
+
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
