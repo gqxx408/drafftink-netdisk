@@ -1,7 +1,27 @@
 import { computed, ref } from "vue";
 import { defineStore } from "pinia";
 import { api, listenProgress, normalizeError } from "../api";
-import type { EventPage, FileVersion, NodeView, PendingOp, ProgressEvent, UploadTask } from "../types";
+import type {
+  EventPage,
+  FileVersion,
+  NodeView,
+  PendingOp,
+  ProgressEvent,
+  ShareView,
+  UploadTask,
+} from "../types";
+
+export type PageKey = "files" | "recent" | "shared" | "activity" | "trash" | "preview";
+export type ToastTone = "" | "ok" | "warn" | "err";
+
+interface Toast {
+  id: number;
+  title: string;
+  desc: string;
+  tone: ToastTone;
+}
+
+let toastSeq = 0;
 
 export const useDriveStore = defineStore("drive", () => {
   const configured = ref(false);
@@ -11,18 +31,53 @@ export const useDriveStore = defineStore("drive", () => {
   const versions = ref<FileVersion[]>([]);
   const pending = ref<PendingOp[]>([]);
   const events = ref<EventPage>({ events: [], nextCursor: null });
+  const shares = ref<ShareView[]>([]);
   const lastError = ref("");
-  const selectedFileId = ref("");
+  const search = ref("");
+  const viewMode = ref<"list" | "grid">("list");
+  const detailVisible = ref(true);
+  const uploadFlyoutOpen = ref(false);
+  const settingsOpen = ref(false);
+  const shareTarget = ref<{ fileId: string; name: string } | null>(null);
+  const selectedIds = ref<string[]>([]);
   const selectedNodeId = ref("");
   const progress = ref<Record<string, ProgressEvent>>({});
+  const toasts = ref<Toast[]>([]);
   let unlisten: (() => void) | null = null;
 
   const activeNodes = computed(() => nodes.value.filter((node) => node.deletedAt === null));
   const deletedNodes = computed(() => nodes.value.filter((node) => node.deletedAt !== null));
+  const filteredNodes = computed(() => {
+    const q = search.value.trim().toLowerCase();
+    if (!q) return activeNodes.value;
+    return activeNodes.value.filter((node) => node.name.toLowerCase().includes(q));
+  });
+  const selectedNodes = computed(() => nodes.value.filter((node) => selectedIds.value.includes(node.id)));
+  const selectedNode = computed(
+    () => nodes.value.find((node) => node.id === selectedNodeId.value) ?? selectedNodes.value[0] ?? null,
+  );
+  const activeUploadCount = computed(
+    () => uploads.value.filter((task) => ["uploading", "hashing", "completing"].includes(task.status)).length,
+  );
 
-  function fail(err: unknown): never {
+  function pushToast(title: string, desc = "", tone: ToastTone = ""): void {
+    const id = ++toastSeq;
+    toasts.value = [...toasts.value, { id, title, desc, tone }];
+    window.setTimeout(() => dismissToast(id), 4200);
+  }
+
+  function dismissToast(id: number): void {
+    toasts.value = toasts.value.filter((toast) => toast.id !== id);
+  }
+
+  function notifyError(err: unknown): void {
     const normalized = normalizeError(err);
     lastError.value = `${normalized.code}：${normalized.message}`;
+    pushToast(normalized.code, normalized.message, "err");
+  }
+
+  function fail(err: unknown): never {
+    notifyError(err);
     throw err;
   }
 
@@ -33,15 +88,19 @@ export const useDriveStore = defineStore("drive", () => {
     });
   }
 
-  async function configure(baseUrl: string, token: string): Promise<void> {
+  async function configure(baseUrl: string, token: string): Promise<boolean> {
     try {
       await setupListener();
       await api.configure(baseUrl, token);
       configured.value = true;
       lastError.value = "";
-      await Promise.all([refresh(), refreshUploads(), refreshLocalFiles()]);
+      settingsOpen.value = false;
+      await Promise.all([refresh(), refreshUploads(), refreshLocalFiles(), loadEvents(), loadPending()]);
+      pushToast("已连接校内服务", "token 只保存在 Rust 层", "ok");
+      return true;
     } catch (err) {
-      fail(err);
+      notifyError(err);
+      return false;
     }
   }
 
@@ -49,7 +108,7 @@ export const useDriveStore = defineStore("drive", () => {
     try {
       nodes.value = await api.listNodes(parentId, true);
     } catch (err) {
-      fail(err);
+      notifyError(err);
     }
   }
 
@@ -57,7 +116,7 @@ export const useDriveStore = defineStore("drive", () => {
     try {
       nodes.value = await api.cachedNodes(parentId, true);
     } catch (err) {
-      fail(err);
+      notifyError(err);
     }
   }
 
@@ -65,7 +124,7 @@ export const useDriveStore = defineStore("drive", () => {
     try {
       uploads.value = await api.uploads();
     } catch (err) {
-      fail(err);
+      notifyError(err);
     }
   }
 
@@ -73,7 +132,7 @@ export const useDriveStore = defineStore("drive", () => {
     try {
       localFiles.value = await api.listLocalFiles();
     } catch (err) {
-      fail(err);
+      notifyError(err);
     }
   }
 
@@ -84,23 +143,19 @@ export const useDriveStore = defineStore("drive", () => {
       return names;
     } catch (err) {
       if (normalizeError(err).code === "E_DRIVE_CANCELLED") return [];
-      fail(err);
+      notifyError(err);
+      return [];
     }
   }
 
-  async function downloadWithDialog(
-    fileId: string,
-    suggestedName: string,
-    version: number | null,
-    reviewerToken: string | null,
-  ): Promise<void> {
-    try {
-      const target = await api.saveDownloadTarget(suggestedName);
-      await downloadFile(fileId, target, version, reviewerToken);
-    } catch (err) {
-      if (normalizeError(err).code === "E_DRIVE_CANCELLED") return;
-      fail(err);
+  async function pickAndUpload(): Promise<void> {
+    const names = await pickUploadFiles();
+    if (names.length === 0) return;
+    for (const name of names) {
+      await uploadFile(name, null, "l1", null);
     }
+    uploadFlyoutOpen.value = true;
+    pushToast("已加入上传队列", `${names.length} 个文件 · 可在状态栏查看`, "ok");
   }
 
   async function uploadFile(
@@ -113,7 +168,7 @@ export const useDriveStore = defineStore("drive", () => {
       await api.upload(relativePath, parentId, sensitivity, versionOf);
       await Promise.all([refresh(), refreshUploads()]);
     } catch (err) {
-      fail(err);
+      notifyError(err);
     }
   }
 
@@ -122,7 +177,7 @@ export const useDriveStore = defineStore("drive", () => {
       await api.resumeUpload(localId);
       await Promise.all([refresh(), refreshUploads()]);
     } catch (err) {
-      fail(err);
+      notifyError(err);
     }
   }
 
@@ -130,8 +185,24 @@ export const useDriveStore = defineStore("drive", () => {
     try {
       await api.cancelUpload(localId);
       await refreshUploads();
+      pushToast("上传已取消", "服务端未完成状态已清理", "warn");
     } catch (err) {
-      fail(err);
+      notifyError(err);
+    }
+  }
+
+  async function downloadWithDialog(
+    fileId: string,
+    suggestedName: string,
+    version: number | null,
+    reviewerToken: string | null,
+  ): Promise<void> {
+    try {
+      const target = await api.saveDownloadTarget(suggestedName);
+      await downloadFile(fileId, target, version, reviewerToken);
+      pushToast("下载完成", suggestedName, "ok");
+    } catch (err) {
+      if (normalizeError(err).code !== "E_DRIVE_CANCELLED") notifyError(err);
     }
   }
 
@@ -145,7 +216,7 @@ export const useDriveStore = defineStore("drive", () => {
       await api.download(fileId, relativeTarget, version, reviewerToken);
       lastError.value = "";
     } catch (err) {
-      fail(err);
+      notifyError(err);
     }
   }
 
@@ -153,7 +224,7 @@ export const useDriveStore = defineStore("drive", () => {
     try {
       versions.value = await api.listVersions(fileId);
     } catch (err) {
-      fail(err);
+      notifyError(err);
     }
   }
 
@@ -161,8 +232,9 @@ export const useDriveStore = defineStore("drive", () => {
     try {
       await api.activateVersion(fileId, version);
       await refresh();
+      pushToast("版本已激活", `v${version}`, "ok");
     } catch (err) {
-      fail(err);
+      notifyError(err);
     }
   }
 
@@ -170,7 +242,7 @@ export const useDriveStore = defineStore("drive", () => {
     try {
       events.value = await api.events(null, 50);
     } catch (err) {
-      fail(err);
+      notifyError(err);
     }
   }
 
@@ -178,8 +250,10 @@ export const useDriveStore = defineStore("drive", () => {
     try {
       await api.queueDelete(nodeId);
       await loadPending();
+      pushToast("已移到回收站", "联网后自动重放", "warn");
+      selectedIds.value = selectedIds.value.filter((id) => id !== nodeId);
     } catch (err) {
-      fail(err);
+      notifyError(err);
     }
   }
 
@@ -187,8 +261,9 @@ export const useDriveStore = defineStore("drive", () => {
     try {
       await api.queueRestore(nodeId);
       await loadPending();
+      pushToast("已加入恢复队列", "联网后自动重放", "ok");
     } catch (err) {
-      fail(err);
+      notifyError(err);
     }
   }
 
@@ -197,7 +272,17 @@ export const useDriveStore = defineStore("drive", () => {
       await api.queueRename(nodeId, name);
       await loadPending();
     } catch (err) {
-      fail(err);
+      notifyError(err);
+    }
+  }
+
+  async function renameNode(nodeId: string, name: string): Promise<void> {
+    try {
+      await api.renameNode(nodeId, name);
+      await refresh();
+      pushToast("重命名完成", name, "ok");
+    } catch (err) {
+      notifyError(err);
     }
   }
 
@@ -205,7 +290,7 @@ export const useDriveStore = defineStore("drive", () => {
     try {
       pending.value = await api.pendingOps();
     } catch (err) {
-      fail(err);
+      notifyError(err);
     }
   }
 
@@ -213,10 +298,63 @@ export const useDriveStore = defineStore("drive", () => {
     try {
       const count = await api.replayPending();
       await Promise.all([loadPending(), refresh()]);
+      pushToast("离线操作已重放", `${count} 条`, "ok");
       return count;
     } catch (err) {
-      fail(err);
+      notifyError(err);
+      return 0;
     }
+  }
+
+  async function createShare(fileId: string, name: string, permission: string, ttl: number): Promise<ShareView | null> {
+    try {
+      const share = await api.createShare(fileId, permission, ttl);
+      shares.value = [share, ...shares.value.filter((item) => item.jti !== share.jti)];
+      pushToast("卡券已签发", `${name} · jti ${share.jti.slice(0, 8)}…`, "ok");
+      return share;
+    } catch (err) {
+      notifyError(err);
+      return null;
+    }
+  }
+
+  async function revokeShare(jti: string): Promise<void> {
+    try {
+      await api.revokeShare(jti);
+      shares.value = shares.value.filter((share) => share.jti !== jti);
+      pushToast("卡券已撤销", `jti ${jti.slice(0, 8)}…`, "warn");
+    } catch (err) {
+      notifyError(err);
+    }
+  }
+
+  function openShare(fileId: string, name: string): void {
+    shareTarget.value = { fileId, name };
+  }
+
+  function closeShare(): void {
+    shareTarget.value = null;
+  }
+
+  function toggleSelect(id: string, additive = false): void {
+    if (additive) {
+      selectedIds.value = selectedIds.value.includes(id)
+        ? selectedIds.value.filter((item) => item !== id)
+        : [...selectedIds.value, id];
+    } else {
+      selectedIds.value = [id];
+    }
+    selectedNodeId.value = id;
+    const node = nodes.value.find((item) => item.id === id);
+    if (node?.file) void loadVersions(node.file.fileId);
+  }
+
+  function selectAll(): void {
+    selectedIds.value = filteredNodes.value.map((node) => node.id);
+  }
+
+  function clearSelection(): void {
+    selectedIds.value = [];
   }
 
   return {
@@ -224,21 +362,36 @@ export const useDriveStore = defineStore("drive", () => {
     nodes,
     activeNodes,
     deletedNodes,
+    filteredNodes,
     uploads,
     localFiles,
     versions,
     pending,
     events,
+    shares,
     lastError,
-    selectedFileId,
+    search,
+    viewMode,
+    detailVisible,
+    uploadFlyoutOpen,
+    settingsOpen,
+    shareTarget,
+    selectedIds,
+    selectedNode,
+    selectedNodes,
     selectedNodeId,
+    activeUploadCount,
     progress,
+    toasts,
+    pushToast,
+    dismissToast,
     configure,
     refresh,
     refreshCached,
     refreshUploads,
     refreshLocalFiles,
     pickUploadFiles,
+    pickAndUpload,
     downloadWithDialog,
     uploadFile,
     resume,
@@ -247,10 +400,18 @@ export const useDriveStore = defineStore("drive", () => {
     queueDelete,
     queueRestore,
     queueRename,
+    renameNode,
     loadVersions,
     activate,
     loadEvents,
     loadPending,
     replay,
+    createShare,
+    revokeShare,
+    openShare,
+    closeShare,
+    toggleSelect,
+    selectAll,
+    clearSelection,
   };
 });

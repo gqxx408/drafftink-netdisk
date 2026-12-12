@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>传输与活动 · drafftink 校本网盘</title>
+<link rel="stylesheet" href="assets/css/app.css">
+<script src="assets/js/icons.js"></script><script src="assets/js/data.js"></script><script src="assets/js/app.js"></script>
+</head>
+<body data-page="activity">
+<header class="app-header">
+  <div class="brand"><div class="brand-mark"><svg class="i"><use href="#i-cloud"/></svg></div>
+    <div><div class="brand-name">drafftink <span>网盘</span></div><div class="brand-sub">校本教学 · 文件基座</div></div></div>
+  <div class="global-search"><svg class="i"><use href="#i-search"/></svg><input id="globalSearch" placeholder="搜索事件…" autocomplete="off"></div>
+  <div class="header-actions">
+    <button class="icon-btn" data-upload="新建文档.odt" title="上传"><svg class="i lg"><use href="#i-upload"/></svg></button>
+    <button class="icon-btn" title="通知"><svg class="i lg"><use href="#i-bell"/></svg><span class="dot"></span></button>
+    <button class="icon-btn" title="设置"><svg class="i lg"><use href="#i-settings"/></svg></button>
+    <div class="avatar">郭</div></div>
+</header>
+<div class="app-body">
+  <aside class="sidebar">
+    <div class="nav-label">文件</div>
+    <a class="nav-item" data-nav="files" href="index.html"><svg class="i"><use href="#i-home"/></svg><span>我的文件</span></a>
+    <a class="nav-item" data-nav="recent" href="recent.html"><svg class="i"><use href="#i-clock"/></svg><span>最近</span></a>
+    <a class="nav-item" data-nav="shared" href="shared.html"><svg class="i"><use href="#i-share"/></svg><span>共享</span><span class="count">4</span></a>
+    <a class="nav-item" data-nav="activity" href="activity.html"><svg class="i"><use href="#i-activity"/></svg><span>传输与活动</span></a>
+    <a class="nav-item" data-nav="trash" href="trash.html"><svg class="i"><use href="#i-trash"/></svg><span>回收站</span></a>
+    <div class="nav-label">校本集成</div>
+    <a class="nav-item" data-nav="preview" href="preview.html"><svg class="i"><use href="#i-eye"/></svg><span>ODF 预览</span></a>
+    <a class="nav-item" href="#" onclick="ndOpenShare();return false"><svg class="i"><use href="#i-key"/></svg><span>签发卡券</span></a>
+    <div class="sidebar-spacer"></div>
+    <div class="quota"><div class="quota-head"><span>存储用量</span><span>38%</span></div>
+      <div class="quota-bar"><i></i></div><div class="quota-foot">38.2 GB / 100 GB · 校内服务器</div></div>
+    <div class="edge-note">camera · drn 走本地深链交接，不链接中心契约</div>
+  </aside>
+  <main class="workspace">
+    <div class="toolbar">
+      <span class="page-title">传输与活动</span>
+      <div class="breadcrumb"><span class="sep">/</span> 上传队列 · EventEnvelope outbox</div>
+      <div class="toolbar-spacer"></div>
+      <button class="btn" data-sim="upload"><svg class="i"><use href="#i-upload"/></svg> 模拟上传</button>
+      <button class="btn btn-primary" data-sim="event"><svg class="i"><use href="#i-activity"/></svg> 模拟事件入队</button>
+    </div>
+    <div class="content-row"><div class="file-pane">
+      <div class="stat-row">
+        <div class="stat"><div class="num blue">2.4 MB/s</div><div class="lbl">当前传输速率</div></div>
+        <div class="stat"><div class="num green">0</div><div class="lbl">推理 / 传输错误</div></div>
+        <div class="stat"><div class="num amber">4</div><div class="lbl">待消费事件</div></div>
+      </div>
+      <div class="card" style="margin-bottom:14px">
+        <div class="section-title"><svg class="i"><use href="#i-activity"/></svg> 链路 C · 事件 outbox
+          <span class="badge warn">生产已实现 · 跨产品消费未接通</span></div>
+        <div class="card-sub">admin（课表/考勤/成绩）· sharing（试卷/公式）· netdisk（文件事件）统一写入 EventEnvelope。</div>
+      </div>
+      <div class="card" style="padding:6px 10px;margin-bottom:14px"><div id="outboxBody"></div></div>
+      <div class="panel-grid">
+        <div class="card"><h3>脱敏约束</h3><div class="card-sub" style="margin-top:8px">
+          事件正文只放 <span class="inline-code">ID</span> / <span class="inline-code">哈希</span> / <span class="inline-code">版本</span>；
+          成绩、公式全文、学生个人信息一律不进事件体。需要内容时按稳定 ID 走同步 API 拉取。</div></div>
+        <div class="card"><h3>离线与幂等</h3><div class="card-sub" style="margin-top:8px">
+          离线产品本地记 outbox，联网后按 <span class="inline-code">event_id</span> 幂等重放；
+          因果依赖（先到 <span class="inline-code">grade.updated</span> 要暂存等 <span class="inline-code">paper.published</span>）在消费端处理。</div></div>
+      </div>
+      <div class="footer-hint">验收口径：断网不丢不重；SHA256SUMS 校验通过；ODF 脚本可解析正文与 MathML。</div>
+    </div></div>
+  </main>
+</div>
+<footer class="statusbar">
+  <span class="sb-item click" id="sbUpload"><svg class="i"><use href="#i-sync"/></svg><span id="sbTrans">传输队列空闲</span><span class="sb-progress"><i id="sbBar" style="width:0"></i></span></span>
+  <span class="sb-item"><svg class="i"><use href="#i-shield"/></svg> RS256 / JWKS · 卡券已验签</span>
+  <div class="sb-right"><span>outbox 4 条待消费</span><span><span class="pulse" style="display:inline-block;vertical-align:middle;margin-right:5px"></span> 已连接校内服务</span></div>
+</footer>
+</body></html>
