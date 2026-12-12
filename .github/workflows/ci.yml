@@ -107,7 +107,7 @@ jobs:
         with:
           node-version: 22
           cache: npm
-          cache-dependency-path: drafftink-netdisk/client/package-lock.json
+          cache-dependency-path: client/package-lock.json
 
       - name: Install Tauri system dependencies
         run: |
