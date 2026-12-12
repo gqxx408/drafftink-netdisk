@@ -1,0 +1,9 @@
+[package]
+name = "drive-domain"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "客户端纯逻辑：分片计划、状态机、冲突与重试规则"
+
+[dependencies]
+drive-ports.workspace = true

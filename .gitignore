@@ -1,0 +1,27 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# 环境变量与密钥（RS256 密钥环、S3 凭据等，绝不入库）
+.env
+.env.*
+!.env.example
+*.pk8
+*.pem
+*.key
+
+# 本地数据库与缓存
+*.db
+*.db-wal
+*.db-shm
+*.sqlite3
+*.sqlite3-*
+
+# 对象存储本地模拟目录
+/minio-data/
+/s3-data/
+
+# 日志与系统文件
+*.log
+.DS_Store
+Thumbs.db

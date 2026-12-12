@@ -1,0 +1,153 @@
+# drafftink-netdisk（校本网盘服务端 + 桌面客户端）
+
+按 `drafftink-校本网盘设计文档.md` 落地的服务端与 Tauri 桌面客户端。遵循既有红线：
+
+- 大文件不经过 axum：服务端只做鉴权、元数据、审计与短时预签名 URL；
+- 字节与语义分离：Silo 只存对象字节，PostgreSQL 存文件树与权限；
+- 跨产品 DTO 与事件复用 `../drafftink-contracts`，身份复用 `../drafftink-id`；
+- 稳定错误码 `E_DRIVE_*`，错误消息不含密钥、连接串或 Silo 凭据；
+- 默认拒绝：`school_id` 在所有仓储查询中强制过滤，动作能力按角色显式放行。
+
+## 里程碑状态
+
+| 里程碑 | 状态 | 说明 |
+|---|---|---|
+| M0 contracts + id | 已完成（前置工作区） | `FileRef`/`file.*` 事件、`AccessClaims` 校验 helper、`drafftink-id` 验签与卡券撤销表 |
+| M1 单文件直传 + PG 元数据 | 已完成 | 上传意图/秒传、分片预签名、完成/取消、下载 URL、文件树、审计与事件、分享卡券 |
+| M2 分片断点续传 / 版本 / 回收站 | 已完成 | Redis 幂等快路径 + PG 持久层回退；应用级版本链（列表/激活/按版本下载）；客户端 SQLite 持久化 upload_id/ETag，支持重连续传 |
+| M3 权限 / 配额 / 审计 | **已完成**：Redis 双维度限流；L3+ AES-256-GCM 封装加密、独立密钥环与轮换、禁止分享、双人复核下载与审计；RBAC+ABAC、配额预检已具备。搜索索引本产品未建立，事件正文只含 ID/哈希 |
+| M4 五产品互联 | 待实现：由 contracts 的 `FileRef` 与事件承接，各产品侧按引用拉取 |
+| M5 部署 / 监控 / 压测 | 待实现：Silo pin release、备份恢复演练、指标告警 |
+
+桌面客户端已完成：`client/` 是独立 Cargo workspace，包含 `drive-ports` / `drive-domain` / `drive-core` / `drive-storage-sqlite` / `drive-transport` / `src-tauri`（bridge）与 Vue 3 + Pinia 前端。M4/M5 仍待实现。
+
+## crate 结构
+
+| crate | 职责 | I/O |
+|---|---|---|
+| `netdisk-ports` | DTO、trait 与稳定错误码，零 FFI | 无 |
+| `netdisk-domain` | 对象 Key、分片计划、权限/配额/名称规则 | 无（纯函数） |
+| `netdisk-core` | 上传下载编排、取消语义、幂等、审计与事件 | 通过 ports trait 注入 |
+| `netdisk-storage-pg` | PostgreSQL 元数据仓储（运行时查询，含 DDL） | sqlx |
+| `netdisk-storage-redis` | 幂等快路径（SET NX EX）与分层回退；双维度固定窗口限流（Lua 原子 INCR+EXPIRE） | redis |
+| `netdisk-crypto` | L3+ 独立 KEK 环（可轮换）、AES-256-GCM DEK 封装/解封，AAD 绑定租户/主体/哈希 | aes-gcm |
+| `netdisk-storage-s3` | S3 SigV4 预签名、multipart 完成/取消、HEAD | reqwest |
+| `netdisk-storage-memory` | 与生产适配器同行为的内存实现，仅测试/演示 | 内存 |
+| `netdisk-api` | axum 路由、Bearer 验签、错误码映射、可执行文件 | 装配层 |
+
+## 运行
+
+```bash
+export DATABASE_URL='postgres://...@127.0.0.1:5432/netdisk'
+export ID_KEY_DIR='<drafftink-id 的 RS256 密钥环目录，必须已由身份服务生成>'
+export NETDISK_KEY_DIR='<L3+ 独立 AES KEK 目录，禁止与 ID_KEY_DIR 相同>'
+export SILO_ENDPOINT_HOST='127.0.0.1:9000'
+export SILO_BUCKET='drafftink'
+export SILO_ACCESS_KEY='<服务端密钥管理注入>'
+export SILO_SECRET_KEY='<服务端密钥管理注入>'
+export NETDISK_MIGRATE=1                                   # 首次启动建表
+export NETDISK_BIND='127.0.0.1:8080'
+# 可选：配置后 Redis 作为幂等快路径；连不上自动退化为只用 PG
+export NETDISK_REDIS_URL='redis://127.0.0.1:6379/0'
+export NETDISK_IDEM_TTL_SECS=604800
+# 限流默认开启（配置 Redis 后）；阈值按动作分档，例：上传 30/分钟/主体、60/分钟/IP
+export NETDISK_RATE_WINDOW_SECS=60
+export NETDISK_RATE_UPLOAD_SUBJECT=30
+export NETDISK_RATE_UPLOAD_IP=60
+export NETDISK_RATE_FAIL_CLOSED=0        # Redis 故障时默认放行；严格环境设 1（且必须配置 Redis）
+cargo run --release -p netdisk-api
+```
+
+`CAPABILITY_DB`（默认 `./netdisk-capabilities.db`）保存与 `drafftink-id` 共用的卡券撤销记录。
+`NETDISK_AUDIENCE` 默认 `drive`，必须与身份服务签发的 `aud` 一致。身份已切至 RS256/JWKS：生产环境必须把 `drafftink-id` 的密钥环挂载到 `ID_KEY_DIR`。注意 `drafftink-id::KeyRing::open` 在目录为空时会生成新密钥，因此本地开发卷里首次启动会自签一套密钥；生产必须挂载已有密钥，避免验签信任错配。
+
+## Docker Compose
+
+```bash
+cp .env.example .env
+# 修改 .env 中的数据库/Silo 密码；生产把 SILO_PUBLIC_ENDPOINT_HOST 改成可达的 https 域名
+docker compose up -d --build
+docker compose logs -f netdisk-api
+```
+
+Compose 启动五个服务：`netdisk-api`（:8080）、`postgres:16`、`redis:7`、`silo`（S3 :9000 / Console :9001）和一次性的 `silo-init`（建桶）。镜像最终只打包 release 二进制与 CA 证书，以非 root 用户运行。
+
+**Rust 从哪里来？** Dockerfile 分两种构建模式，由 `.env` 的 `NETDISK_BUILD_TARGET` 决定：
+
+| 模式 | Rust 来源 | 命令 |
+|---|---|---|
+| `runtime`（默认推荐用于 CI） | Docker 拉取 `RUST_IMAGE` 基础镜像（默认 `rust:1-bookworm`），镜像自带 `rustc` / `cargo` / `cc`，Dockerfile 不 apt 安装 Rust | `NETDISK_BUILD_TARGET=runtime docker compose up -d --build` |
+| `runtime-host`（本机快捷模式） | 不在镜像里获取 Rust；宿主机先 release 编译，Docker 只 `COPY target/release/netdisk-api` | `cargo build --release -p netdisk-api && docker compose up -d --build` |
+
+Windows 主机注意：`runtime-host` 必须是 Linux ELF 二进制。请在 WSL 里执行 `cargo build --release -p netdisk-api`，不要把 `target/release/netdisk-api.exe` 打包进 Debian 镜像；或者直接用 `runtime` 模式让 Rust 基础镜像在容器里编译。
+
+构建上下文是服务器目录；两个仓库外路径依赖通过 Compose 的 `additional_contexts` 注入（`../drafftink-contracts`、`../drafftink-id`），避免把父目录整个 800 MB 传进 Docker。基础镜像可用 `.env` 里的 `RUST_IMAGE` / `DEBIAN_IMAGE` 覆盖，便于使用本地镜像源；`.dockerignore` 只放行宿主机已编译的 `netdisk-api`。
+
+`SILO_ENDPOINT_HOST` 是服务端在 Docker 网络内访问 Silo 的地址（默认 `http://silo:9000`），`SILO_PUBLIC_ENDPOINT_HOST` 是下发给客户端的预签名 URL 主机（默认 `http://localhost:9000`）。两者分离的签名实现见 `netdisk-storage-s3`。本地 http 只用于开发；生产必须挂 TLS 反代、pin 固定 Silo release 并更换全部默认凭据。
+
+`idkeys`、`drivekeys`、`capabilitydb`、`pgdata`、`redisdata`、`silodata` 都是命名卷，重建容器不会丢数据。
+
+## API
+
+| 方法 | 路径 | 说明 |
+|---|---|---|
+| GET | `/health` | 健康检查 |
+| POST | `/api/drive/uploads` | 申请上传意图；`sensitivity` 默认 `l1`，L3+ 返回 `encryption` 授权；命中 `content_hash` 且敏感级一致时秒传 |
+| GET | `/api/drive/uploads/{id}/parts` | 分片预签名 PUT URL（含 `x-amz-meta-content-sha256`） |
+| POST | `/api/drive/uploads/{id}/complete` | 提交 ETag 列表；复核大小与哈希后落库并发布事件 |
+| POST | `/api/drive/uploads/{id}/cancel` | 取消未完成上传，调用 S3 AbortMultipartUpload；幂等 |
+| GET | `/api/drive/files/{id}/download-url` | 短时下载 URL，可带 `?capability=<jwt>` 与 `?version=<n>`；L3+ 必须额外带 `X-Drafftink-Reviewer: Bearer <复核人 token>` |
+| GET | `/api/drive/files/{id}/versions` | 列出版本链（`chainId` 稳定，逐版返回 `fileId`/哈希/元数据） |
+| POST | `/api/drive/files/{id}/versions` | `{ "version": n }` 激活历史版本；旧版本对象保留可再次切回 |
+| GET | `/api/drive/nodes` | 目录列表，支持 `parentId/includeDeleted/limit/offset` |
+| POST | `/api/drive/nodes` | `createDir` / `rename` / `move` |
+| DELETE | `/api/drive/nodes/{id}` | 逻辑删除，进入回收站 |
+| POST | `/api/drive/nodes/{id}/restore` | 从回收站恢复 |
+| POST | `/api/drive/shares` | 签发能力卡券并发布 `file.shared` |
+| POST | `/api/drive/shares/{jti}/revoke` | 即时撤销，共用身份服务撤销表 |
+| GET | `/api/drive/events` | 订阅本人可见事件，支持 `since`/`limit` |
+
+## 关键取舍与已知边界
+
+1. **内容哈希复核**：multipart ETag 不作为秒传依据。上传 PUT 时把客户端计算的 SHA-256 写进 `x-amz-meta-content-sha256`，完成时 HEAD 校验大小与元数据哈希；若 Silo 目标 release 不支持该元数据，需要改为服务端按 Key 下载后计算哈希的兜底路径。
+2. **幂等**：`device_id + actor_id + change_id` 先读 Redis 快路径、再读 PG 持久层，命中回填 Redis；写入先落 PG 再更新 Redis，Redis 故障自动降级且不影响主流程。重放返回同一 `UploadIntent`。限流仍属 M3。
+3. **配额**：按角色静态预算预检，上传申请时以已完成文件总大小估算；真正的预留/结算与班级/学校三级配额留待 M3。
+4. **版本**：应用级 `drive_file_version` 表是唯一版本口径，`FileRef.version_id` 为 `vN`；`chain_id` 稳定，节点可切到任意历史版本。上传带 `versionOf` 即续写版本链（秒传也形成版本，不重复存字节）。Silo 的 `x-amz-version-id` 仅作可选元数据 `s3VersionId` 记录，**绝不依赖** Silo 的版本/对象锁能力。
+5. **Silo 合规**：只走 S3 HTTP API，不改源码、不随产品分发二进制；`ObjectStore` trait 保留可替换性。
+6. **身份**：已跟随 `drafftink-id` 切到 RS256/JWKS，与 id 共享密钥环目录并校验 `aud=drive`；上游 LDAP/OIDC/企微仍未接入。
+7. **限流**：axum 中间件按 `主体 + 客户端 IP` 双维度计数，任一超限返回 `E_DRIVE_RATE_LIMITED` / 429 与 `Retry-After`；上传/下载/分享/节点操作分档。验签失败的 token 按 SHA-256 摘要做匿名维度计数，绝不把 token 明文写进 Redis key。Redis 故障默认放行，开启 `NETDISK_RATE_FAIL_CLOSED=1` 时则拒绝启动/请求。健康检查不限流。
+8. **L3+ 加密**：KEK 存于独立 `NETDISK_KEY_DIR`（0600，可轮换，旧密钥保留解封在途文件），与 `ID_KEY_DIR`/Silo 凭据隔离；每文件随机 DEK，AES-256-GCM，AAD 绑定 `school_id + owner_id + content_hash`。PostgreSQL 只存封装态 `wrappedJson`、keyId 与内容 nonce，明文 DEK 只出现在授权响应且 `Debug` 脱敏。grant 自带 `aad` 字段，客户端 core 必须先用它加密字节再 PUT 到预签名 URL（已实现）；秒传复用原 DEK，不重新生成。L3+ 禁止分享卡券；下载必须有同校、不同主体且具备相应角色的复核人签名 token，审计动作串包含复核人 ID；L4 只允许校级/资产角色上传，复核收紧到教务/校管。事件正文不含敏感级、文件名或 DEK。
+9. **客户端**：前端只发 invoke，不持有 Silo 凭据、不读原始字节、不保存长期 token（仅在设置页写入一次，之后只存 Rust 层）。Tauri bridge 的路径白名单只允许应用数据目录下的 uploads/downloads，拒绝绝对路径与 `..`；大文件分片直连 Silo，字节不经过 IPC。L3+ 解密在 Rust core 内完成后再落盘。
+
+## 客户端运行
+
+```bash
+cd client
+npm install
+npm run tauri dev        # 前端 1420 + Tauri 窗口；先在设置页填服务地址与 token
+npm run tauri:build      # release 编译 + 打包（会先跑 npm run build）
+```
+
+客户端通过 `client/.cargo/config.toml` 把 `target-dir` 指向仓库根的 `target/`，与服务端共用编译缓存；Rust 侧仍保留独立 `Cargo.lock`。
+
+设置页的「原生选择文件」会打开系统文件对话框，Rust 层把所选文件复制到应用数据目录下的 `uploads/`（同名自动加序号，不覆盖），随后仍从该目录列表选择相对路径上传；下载可用「另存为」打开系统保存对话框，但路径被限制在 `downloads/` 白名单内。断点续传状态、分片 ETag、节点缓存与离线操作队列存在 `drive.sqlite3`（rusqlite bundled + WAL）。
+
+## 验证（全部 release）
+
+```bash
+# 服务端
+cargo fmt --all
+cargo clippy --workspace --all-targets --release -- -D warnings
+cargo test --workspace --release          # 36 passed，2 ignored（需真实 Redis）
+cargo build --workspace --release
+
+# 客户端（独立 workspace）
+cd client
+cargo fmt --all
+cargo clippy --workspace --all-targets --release -- -D warnings
+cargo test --workspace --release          # 14 passed
+cargo build --workspace --release
+npm ci && npm run build                   # vue-tsc --noEmit + vite build
+```
+
+测试覆盖：对象 Key 去标识化与路径穿越拒绝、角色权限矩阵、配额溢出、分片计划、幂等重放与分层回退、取消语义、哈希不一致拒绝、跨租户拒绝、秒传引用、版本链列表/激活/按版本下载/秒传续版、分享撤销即时生效、限流 429/Retry-After/IP 维度/fail-open 与 fail-closed、L3+ 密钥轮换与 AAD 篡改拒绝/双人复核/禁止分享/事件脱敏、HTTP 层鉴权/错误码/主流程与版本路由。`REDIS_URL` 指向测试实例后可运行被忽略的 Redis SET NX EX 与限流原子计数集成用例。客户端测试覆盖状态机非法迁移、分片边界、冲突命名、重试白名单、SQLite 队列与 ETag 持久化、token 注入、错误码解析、L3+ 分片加密解密与路径穿越拒绝。

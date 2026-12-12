@@ -1,0 +1,494 @@
+//! core 端到端测试：用内存适配器验证编排、幂等、取消、权限与审计。
+
+use std::sync::Arc;
+
+use drafftink_contracts::{Actor, ActorRole, Capability, Scope};
+use netdisk_core::DriveService;
+use netdisk_ports::{
+    error::NetError, CreateUploadRequest, NodeAction, NodeMutation, PartEtag, ShareRequest,
+};
+use netdisk_storage_memory::{MemoryCapabilities, MemoryObjectStore, MemoryRepo};
+
+type Service = DriveService<MemoryRepo, MemoryObjectStore, MemoryCapabilities>;
+
+fn fixture() -> (Service, Arc<MemoryRepo>, Arc<MemoryObjectStore>) {
+    let repo = Arc::new(MemoryRepo::new());
+    let objects = Arc::new(MemoryObjectStore::new());
+    let caps = Arc::new(MemoryCapabilities::new());
+    let service = DriveService::new(repo.clone(), objects.clone(), caps);
+    (service, repo, objects)
+}
+
+fn actor(role: ActorRole, id: &str, school: &str) -> Actor {
+    Actor::new(id, role, Scope::new(school))
+}
+
+fn hash(c: char) -> String {
+    c.to_string().repeat(64)
+}
+
+fn request(name: &str, content_hash: &str, size: u64, change: &str) -> CreateUploadRequest {
+    CreateUploadRequest {
+        parent_id: None,
+        name: name.to_owned(),
+        size_bytes: size,
+        mime: "application/pdf".to_owned(),
+        content_hash: content_hash.to_owned(),
+        device_id: "device-1".to_owned(),
+        change_id: change.to_owned(),
+        version_of: None,
+        sensitivity: netdisk_ports::Sensitivity::L1,
+    }
+}
+
+async fn finish_upload(
+    service: &Service,
+    who: &Actor,
+    req: CreateUploadRequest,
+    count: u32,
+) -> String {
+    let intent = service.create_upload(who, req).await.unwrap();
+    let parts = service.presign_parts(who, &intent.upload_id).await.unwrap();
+    assert_eq!(parts.len(), count as usize);
+    let etags: Vec<PartEtag> = parts
+        .into_iter()
+        .map(|p| PartEtag {
+            part_number: p.part_number,
+            etag: format!("etag-{}", p.part_number),
+        })
+        .collect();
+    service
+        .complete_upload(who, &intent.upload_id, &etags)
+        .await
+        .unwrap()
+        .file_id
+}
+
+#[tokio::test]
+async fn upload_download_and_dedup_use_file_reference_not_bytes() {
+    let (service, repo, _) = fixture();
+    let teacher = actor(ActorRole::Teacher, "teacher-1", "school-1");
+    let size = 8 * 1024 * 1024 + 3;
+    let file_id = finish_upload(
+        &service,
+        &teacher,
+        request("unit1.pdf", &hash('a'), size, "change-1"),
+        2,
+    )
+    .await;
+
+    let link = service
+        .download_url(&teacher, &file_id, None, None)
+        .await
+        .unwrap();
+    assert!(link.file.is_well_formed());
+    assert_eq!(link.file.size_bytes, size);
+    assert!(link.url.starts_with("https://silo.invalid/"));
+
+    // 同一内容哈希直接返回 FileRef，不产生新的上传意图。
+    let instant = service
+        .create_upload(
+            &teacher,
+            request("unit1-copy.pdf", &hash('a'), size, "change-2"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(instant.instant_file.unwrap().file_id, file_id);
+    assert!(instant.upload_id.is_empty());
+
+    let nodes = service
+        .list_nodes(&teacher, None, false, 50, 0)
+        .await
+        .unwrap();
+    assert_eq!(nodes.len(), 2);
+    assert!(nodes.iter().all(|n| n.file.is_some()));
+    assert_eq!(repo.event_count(), 3); // FileUploaded + FileVersionCreated + 秒传 FileUploaded
+    assert!(repo.audit_count() >= 3);
+}
+
+#[tokio::test]
+async fn idempotent_replay_and_cancel_semantics() {
+    let (service, _, _) = fixture();
+    let student = actor(ActorRole::Student, "student-1", "school-1");
+    let req = request("homework.pdf", &hash('b'), 128, "change-1");
+    let first = service.create_upload(&student, req.clone()).await.unwrap();
+    let replay = service.create_upload(&student, req).await.unwrap();
+    assert_eq!(first.upload_id, replay.upload_id);
+    assert!(replay.duplicate);
+
+    service
+        .cancel_upload(&student, &first.upload_id)
+        .await
+        .unwrap();
+    // 重复取消幂等。
+    service
+        .cancel_upload(&student, &first.upload_id)
+        .await
+        .unwrap();
+    let err = service
+        .presign_parts(&student, &first.upload_id)
+        .await
+        .unwrap_err();
+    assert_eq!(err, NetError::UploadConflict);
+    let err = service
+        .complete_upload(&student, &first.upload_id, &[])
+        .await
+        .unwrap_err();
+    assert_eq!(err, NetError::UploadConflict);
+}
+
+#[tokio::test]
+async fn hash_size_quota_and_tenant_guards() {
+    let (service, _, objects) = fixture();
+    let student = actor(ActorRole::Student, "student-1", "school-1");
+    let outsider = actor(ActorRole::Student, "student-2", "school-2");
+    let oversized = service
+        .create_upload(
+            &student,
+            request("huge.bin", &hash('c'), 3 * 1024 * 1024 * 1024, "change-big"),
+        )
+        .await;
+    assert_eq!(oversized.unwrap_err(), NetError::QuotaExceeded);
+
+    let intent = service
+        .create_upload(&student, request("s.pdf", &hash('d'), 10, "change-1"))
+        .await
+        .unwrap();
+    // 不同学校的主体不能读取或续传其他学校的上传任务。
+    let err = service
+        .presign_parts(&outsider, &intent.upload_id)
+        .await
+        .unwrap_err();
+    assert_eq!(err, NetError::ScopeDenied);
+    let err = service
+        .complete_upload(&outsider, &intent.upload_id, &[])
+        .await
+        .unwrap_err();
+    assert_eq!(err, NetError::ScopeDenied);
+
+    objects.override_object_hash(&intent.object_key, &hash('e'));
+    let etags = [PartEtag {
+        part_number: 1,
+        etag: "etag-1".to_owned(),
+    }];
+    let err = service
+        .complete_upload(&student, &intent.upload_id, &etags)
+        .await
+        .unwrap_err();
+    assert_eq!(err, NetError::ContentHashMismatch);
+}
+
+#[tokio::test]
+async fn share_capability_can_be_revoked_immediately() {
+    let (service, _, _) = fixture();
+    let owner = actor(ActorRole::Teacher, "teacher-1", "school-1");
+    let reader = actor(ActorRole::Student, "student-1", "school-1");
+    let file_id = finish_upload(
+        &service,
+        &owner,
+        request("grade.pdf", &hash('f'), 32, "change-1"),
+        1,
+    )
+    .await;
+
+    assert_eq!(
+        service
+            .download_url(&reader, &file_id, None, None)
+            .await
+            .unwrap_err(),
+        NetError::Forbidden
+    );
+    let share = service
+        .create_share(
+            &owner,
+            ShareRequest {
+                file_id: file_id.clone(),
+                permission: Capability::Viewer,
+                ttl_seconds: Some(600),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(service
+        .download_url(&reader, &file_id, Some(&share.capability_token), None)
+        .await
+        .is_ok());
+
+    service.revoke_share(&owner, &share.jti).await.unwrap();
+    assert_eq!(
+        service
+            .download_url(&reader, &file_id, Some(&share.capability_token), None)
+            .await
+            .unwrap_err(),
+        NetError::CapabilityExpired
+    );
+}
+
+#[tokio::test]
+async fn node_tree_rename_move_delete_restore_and_conflict() {
+    let (service, _, _) = fixture();
+    let owner = actor(ActorRole::Teacher, "teacher-1", "school-1");
+    let dir = service
+        .mutate_node(
+            &owner,
+            "",
+            NodeMutation {
+                action: NodeAction::CreateDir,
+                name: Some("class-1".to_owned()),
+                parent_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    let conflict = service
+        .mutate_node(
+            &owner,
+            "",
+            NodeMutation {
+                action: NodeAction::CreateDir,
+                name: Some("class-1".to_owned()),
+                parent_id: None,
+            },
+        )
+        .await;
+    assert_eq!(conflict.unwrap_err(), NetError::NameConflict);
+
+    let renamed = service
+        .mutate_node(
+            &owner,
+            &dir.id,
+            NodeMutation {
+                action: NodeAction::Rename,
+                name: Some("class-2".to_owned()),
+                parent_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(renamed.name, "class-2");
+
+    service.delete_node(&owner, &dir.id).await.unwrap();
+    let hidden = service
+        .list_nodes(&owner, None, false, 50, 0)
+        .await
+        .unwrap();
+    assert!(hidden.is_empty());
+    service.restore_node(&owner, &dir.id).await.unwrap();
+    let restored = service
+        .list_nodes(&owner, None, false, 50, 0)
+        .await
+        .unwrap();
+    assert_eq!(restored.len(), 1);
+
+    let file_id = finish_upload(
+        &service,
+        &owner,
+        netdisk_ports::CreateUploadRequest {
+            parent_id: Some(dir.id.clone()),
+            ..request("a.pdf", &hash('1'), 8, "change-file")
+        },
+        1,
+    )
+    .await;
+    let nodes = service
+        .list_nodes(&owner, Some(&dir.id), false, 50, 0)
+        .await
+        .unwrap();
+    let file_node = nodes
+        .iter()
+        .find(|n| n.file.as_ref().is_some_and(|f| f.file_id == file_id))
+        .expect("上传后应生成文件节点");
+    let other = actor(ActorRole::Student, "student-2", "school-1");
+    assert_eq!(
+        service
+            .delete_node(&other, &file_node.id)
+            .await
+            .unwrap_err(),
+        NetError::Forbidden
+    );
+}
+
+#[tokio::test]
+async fn version_chain_lists_activates_and_downloads_specific_version() {
+    let (service, repo, _) = fixture();
+    let owner = actor(ActorRole::Teacher, "teacher-1", "school-1");
+    let v1 = finish_upload(
+        &service,
+        &owner,
+        request("contract.pdf", &hash('a'), 16, "change-v1"),
+        1,
+    )
+    .await;
+
+    let mut req = request("contract.pdf", &hash('b'), 24, "change-v2");
+    req.version_of = Some(v1.clone());
+    let v2 = finish_upload(&service, &owner, req, 1).await;
+    assert_ne!(v1, v2);
+
+    let versions = service.list_versions(&owner, &v2).await.unwrap();
+    assert_eq!(versions.len(), 2);
+    assert_eq!(versions[0].version, 1);
+    assert_eq!(versions[0].content_hash, hash('a'));
+    assert_eq!(versions[1].version, 2);
+    assert_eq!(versions[1].file_id, v2);
+    assert_eq!(versions[1].s3_version_id.as_deref(), Some("v-1"));
+
+    // 文件树节点自动指向最新版本。
+    let nodes = service
+        .list_nodes(&owner, None, false, 50, 0)
+        .await
+        .unwrap();
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(nodes[0].file.as_ref().unwrap().file_id, v2);
+
+    // 按版本号下载旧内容：仍走预签名，不经 axum 传字节。
+    let old = service
+        .download_url(&owner, &v2, None, Some(1))
+        .await
+        .unwrap();
+    assert_eq!(old.file.content_hash, hash('a'));
+    assert_eq!(old.file.version_id.as_deref(), Some("v1"));
+
+    // 激活历史版本后节点切回 v1，再切回 v2。
+    let activated = service.activate_version(&owner, &v2, 1).await.unwrap();
+    assert_eq!(activated.content_hash, hash('a'));
+    let nodes = service
+        .list_nodes(&owner, None, false, 50, 0)
+        .await
+        .unwrap();
+    assert_eq!(nodes[0].file.as_ref().unwrap().file_id, v1);
+
+    service.activate_version(&owner, &v1, 2).await.unwrap();
+    let nodes = service
+        .list_nodes(&owner, None, false, 50, 0)
+        .await
+        .unwrap();
+    assert_eq!(nodes[0].file.as_ref().unwrap().file_id, v2);
+
+    // 跨校主体查不到版本链（仓储层强制 school_id 过滤，不泄露存在性）。
+    let outsider = actor(ActorRole::Teacher, "teacher-2", "school-2");
+    assert_eq!(
+        service.list_versions(&outsider, &v2).await.unwrap_err(),
+        NetError::NotFound
+    );
+    assert!(repo.event_count() >= 4);
+}
+
+#[tokio::test]
+async fn instant_upload_can_extend_version_chain_without_storing_bytes_twice() {
+    let (service, _, _) = fixture();
+    let owner = actor(ActorRole::Teacher, "teacher-1", "school-1");
+    let v1 = finish_upload(
+        &service,
+        &owner,
+        request("same.pdf", &hash('c'), 8, "change-v1"),
+        1,
+    )
+    .await;
+
+    // 同一哈希命中秒传：对象存储的 HEAD 状态仍只有一份，但版本链增加一层。
+    let mut req = request("same.pdf", &hash('c'), 8, "change-v2");
+    req.version_of = Some(v1);
+    let instant = service.create_upload(&owner, req).await.unwrap();
+    assert_eq!(instant.instant_file.unwrap().content_hash, hash('c'));
+    let file_id = service
+        .list_nodes(&owner, None, false, 50, 0)
+        .await
+        .unwrap()[0]
+        .file
+        .as_ref()
+        .unwrap()
+        .file_id
+        .clone();
+    let versions = service.list_versions(&owner, &file_id).await.unwrap();
+    assert_eq!(versions.len(), 2);
+    assert_eq!(versions[1].version, 2);
+    assert_eq!(versions[1].content_hash, hash('c'));
+    assert_eq!(versions[0].file_id, versions[1].file_id);
+}
+
+#[tokio::test]
+async fn l3_plus_uses_independent_keys_dual_review_and_blocks_share() {
+    use drafftink_contracts::Capability;
+    use netdisk_ports::{Sensitivity, ShareRequest};
+
+    let (service, _, _) = fixture();
+    let key_dir = std::env::temp_dir().join(format!("netdisk-core-l3-{}", uuid::Uuid::new_v4()));
+    let keys = Arc::new(netdisk_crypto::DriveKeyRing::open(key_dir).unwrap());
+    let service = service.with_encryption(keys);
+
+    let owner = actor(ActorRole::Teacher, "teacher-1", "school-1");
+    let reviewer = actor(ActorRole::Teacher, "reviewer-1", "school-1");
+    let mut req = request("grade.pdf", &hash('9'), 16, "change-l3");
+    req.sensitivity = Sensitivity::L3;
+    let intent = service.create_upload(&owner, req).await.unwrap();
+    let grant = intent.encryption.clone().expect("L3 必须返回加密授权");
+    assert!(!grant.dek_b64.is_empty());
+    assert!(!grant.nonce_b64.is_empty());
+
+    let parts = service
+        .presign_parts(&owner, &intent.upload_id)
+        .await
+        .unwrap();
+    let etags: Vec<PartEtag> = parts
+        .into_iter()
+        .map(|p| PartEtag {
+            part_number: p.part_number,
+            etag: "etag".to_owned(),
+        })
+        .collect();
+    let file = service
+        .complete_upload(&owner, &intent.upload_id, &etags)
+        .await
+        .unwrap();
+    let nodes = service
+        .list_nodes(&owner, None, false, 50, 0)
+        .await
+        .unwrap();
+    assert_eq!(nodes[0].sensitivity, Sensitivity::L3);
+
+    // 无复核人拒绝；有独立复核人时可拿到同一份 DEK 授权。
+    assert_eq!(
+        service
+            .download_url(&owner, &file.file_id, None, None)
+            .await
+            .unwrap_err(),
+        NetError::Forbidden
+    );
+    let link = service
+        .download_url_with_review(&owner, &file.file_id, None, None, Some(&reviewer))
+        .await
+        .unwrap();
+    let opened = link.encryption.expect("L3 下载必须返回解密授权");
+    assert_eq!(opened.dek_b64, grant.dek_b64);
+    assert_eq!(link.reviewer_id.as_deref(), Some("reviewer-1"));
+
+    // L3+ 禁止分享卡券，L4 禁止学生上传。
+    let err = service
+        .create_share(
+            &owner,
+            ShareRequest {
+                file_id: file.file_id.clone(),
+                permission: Capability::Viewer,
+                ttl_seconds: None,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err, NetError::Forbidden);
+    let student = actor(ActorRole::Student, "student-1", "school-1");
+    let mut l4 = request("health.pdf", &hash('8'), 8, "change-l4");
+    l4.sensitivity = Sensitivity::L4;
+    assert_eq!(
+        service.create_upload(&student, l4).await.unwrap_err(),
+        NetError::Forbidden
+    );
+
+    // 敏感信息不进事件正文。
+    let events = service.events(&owner, None, 50).await.unwrap();
+    for event in events.events {
+        let json = serde_json::to_string(&event).unwrap().to_ascii_lowercase();
+        assert!(!json.contains("grade.pdf"), "事件正文泄露文件名");
+        assert!(!json.contains(&grant.dek_b64));
+    }
+}

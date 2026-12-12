@@ -1,0 +1,1 @@
+{"default":{"identifier":"default","description":"网盘桌面端默认权限：仅允许文件选择与另存为，不开放任意路径读写","local":true,"windows":["main"],"permissions":["core:default","dialog:allow-open","dialog:allow-save"]}}

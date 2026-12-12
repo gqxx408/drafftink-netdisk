@@ -1,0 +1,13 @@
+[package]
+name = "netdisk-storage-memory"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "校本网盘的内存适配器：仅用于测试与本地演示，不用于生产"
+
+[dependencies]
+netdisk-ports.workspace = true
+drafftink-contracts.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+async-trait.workspace = true

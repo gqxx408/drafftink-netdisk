@@ -1,0 +1,626 @@
+//! HTTP 层测试：真实 drafftink-id 验签 + 内存仓储，覆盖鉴权与主要路由。
+
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use axum::{
+    body::{to_bytes, Body},
+    http::{header::CONTENT_TYPE, Method, Request, StatusCode},
+};
+use drafftink_contracts::{Actor, ActorRole, Scope};
+use drafftink_id::{token::TokenService, KeyRing, SqliteStore};
+use netdisk_api::{router, AppState, IdCapabilityAdapter, RateLimits};
+use netdisk_core::DriveService;
+use netdisk_ports::{error::NetError, NetResult, RateDecision, RateLimitKey, RateLimiter};
+use netdisk_storage_memory::{MemoryObjectStore, MemoryRateLimiter, MemoryRepo};
+use serde_json::{json, Value};
+use tower::ServiceExt;
+
+type TestRouter = axum::Router;
+
+fn fixture() -> (TestRouter, Arc<TokenService>) {
+    let key_dir = std::env::temp_dir().join(format!("netdisk-api-test-{}", uuid::Uuid::new_v4()));
+    let keys = Arc::new(KeyRing::open(key_dir).unwrap());
+    let tokens = Arc::new(TokenService::new(
+        keys,
+        "drafftink-id".into(),
+        900,
+        3600,
+        vec!["drive".into(), "im".into()],
+    ));
+    let store = Arc::new(SqliteStore::open(":memory:").unwrap());
+    let caps = Arc::new(IdCapabilityAdapter::new(tokens.clone(), store));
+    let service = Arc::new(DriveService::new(
+        Arc::new(MemoryRepo::new()),
+        Arc::new(MemoryObjectStore::new()),
+        caps,
+    ));
+    let app = router(AppState::new(service, tokens.clone(), "drive"));
+    (app, tokens)
+}
+
+fn token(tokens: &TokenService, id: &str, role: ActorRole) -> String {
+    let actor = Actor::new(id, role, Scope::new("school-1"));
+    tokens.issue_access(&actor, "drive").unwrap().token
+}
+
+async fn call(
+    app: &TestRouter,
+    method: Method,
+    uri: &str,
+    bearer: Option<&str>,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let mut builder = Request::builder().method(method).uri(uri);
+    if let Some(token) = bearer {
+        builder = builder.header("Authorization", format!("Bearer {token}"));
+    }
+    if body.is_some() {
+        builder = builder.header(CONTENT_TYPE, "application/json");
+    }
+    let payload = body.map(|v| v.to_string()).unwrap_or_default();
+    let response = app
+        .clone()
+        .oneshot(builder.body(Body::from(payload)).unwrap())
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    let json: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    (status, json)
+}
+
+#[tokio::test]
+async fn unauthenticated_and_wrong_audience_are_rejected() {
+    let (app, tokens) = fixture();
+    let (status, body) = call(&app, Method::GET, "/api/drive/nodes", None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["code"], "E_DRIVE_UNAUTHORIZED");
+
+    let wrong = Actor::new("teacher-1", ActorRole::Teacher, Scope::new("school-1"));
+    let im_token = tokens.issue_access(&wrong, "im").unwrap().token;
+    let (status, _) = call(&app, Method::GET, "/api/drive/nodes", Some(&im_token), None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn upload_presign_complete_download_and_list_flow() {
+    let (app, tokens) = fixture();
+    let auth = token(&tokens, "teacher-1", ActorRole::Teacher);
+    let hash = "a".repeat(64);
+
+    let (status, intent) = call(
+        &app,
+        Method::POST,
+        "/api/drive/uploads",
+        Some(&auth),
+        Some(json!({
+            "parentId": null,
+            "name": "unit1.pdf",
+            "sizeBytes": 16,
+            "mime": "application/pdf",
+            "contentHash": hash,
+            "deviceId": "device-1",
+            "changeId": "change-1"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let upload_id = intent["uploadId"].as_str().unwrap().to_owned();
+
+    let (status, parts) = call(
+        &app,
+        Method::GET,
+        &format!("/api/drive/uploads/{upload_id}/parts"),
+        Some(&auth),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let parts = parts.as_array().unwrap();
+    assert_eq!(parts.len(), 1);
+    assert!(parts[0]["url"].as_str().unwrap().contains("silo.invalid"));
+
+    let part_number = parts[0]["partNumber"].as_u64().unwrap();
+    let (status, file) = call(
+        &app,
+        Method::POST,
+        &format!("/api/drive/uploads/{upload_id}/complete"),
+        Some(&auth),
+        Some(json!({ "parts": [{ "partNumber": part_number, "etag": "etag-1" }] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let file_id = file["fileId"].as_str().unwrap().to_owned();
+    assert_eq!(file["contentHash"], hash);
+
+    let (status, link) = call(
+        &app,
+        Method::GET,
+        &format!("/api/drive/files/{file_id}/download-url"),
+        Some(&auth),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(link["url"].as_str().unwrap().contains("download=1"));
+
+    let (status, nodes) = call(&app, Method::GET, "/api/drive/nodes", Some(&auth), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(nodes.as_array().unwrap().len(), 1);
+    assert_eq!(nodes[0]["name"], "unit1.pdf");
+}
+
+#[tokio::test]
+async fn share_flow_revokes_capability_immediately() {
+    let (app, tokens) = fixture();
+    let owner = token(&tokens, "teacher-1", ActorRole::Teacher);
+    let reader = token(&tokens, "student-1", ActorRole::Student);
+    let hash = "b".repeat(64);
+
+    let (_, intent) = call(
+        &app,
+        Method::POST,
+        "/api/drive/uploads",
+        Some(&owner),
+        Some(json!({
+            "name": "grade.pdf", "sizeBytes": 8, "mime": "application/pdf",
+            "contentHash": hash, "deviceId": "d", "changeId": "c"
+        })),
+    )
+    .await;
+    let upload_id = intent["uploadId"].as_str().unwrap().to_owned();
+    let (_, _) = call(
+        &app,
+        Method::GET,
+        &format!("/api/drive/uploads/{upload_id}/parts"),
+        Some(&owner),
+        None,
+    )
+    .await;
+    let (_, file) = call(
+        &app,
+        Method::POST,
+        &format!("/api/drive/uploads/{upload_id}/complete"),
+        Some(&owner),
+        Some(json!({ "parts": [{ "partNumber": 1, "etag": "e1" }] })),
+    )
+    .await;
+    let file_id = file["fileId"].as_str().unwrap().to_owned();
+
+    let (status, share) = call(
+        &app,
+        Method::POST,
+        "/api/drive/shares",
+        Some(&owner),
+        Some(json!({ "fileId": file_id, "permission": "viewer", "ttlSeconds": 600 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let capability = share["capabilityToken"].as_str().unwrap().to_owned();
+    let jti = share["jti"].as_str().unwrap().to_owned();
+
+    let (status, _) = call(
+        &app,
+        Method::GET,
+        &format!("/api/drive/files/{file_id}/download-url?capability={capability}"),
+        Some(&reader),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, _) = call(
+        &app,
+        Method::POST,
+        &format!("/api/drive/shares/{jti}/revoke"),
+        Some(&owner),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, body) = call(
+        &app,
+        Method::GET,
+        &format!("/api/drive/files/{file_id}/download-url?capability={capability}"),
+        Some(&reader),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["code"], "E_DRIVE_CAPABILITY_EXPIRED");
+}
+
+#[tokio::test]
+async fn invalid_payload_uses_stable_error_code() {
+    let (app, tokens) = fixture();
+    let auth = token(&tokens, "teacher-1", ActorRole::Teacher);
+    let (status, body) = call(
+        &app,
+        Method::POST,
+        "/api/drive/uploads",
+        Some(&auth),
+        Some(json!({
+            "name": "bad.pdf", "sizeBytes": 1, "mime": "application/pdf",
+            "contentHash": "not-a-hash", "deviceId": "d", "changeId": "c"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(body["code"], "E_DRIVE_INVALID_ARGUMENT");
+}
+
+#[tokio::test]
+async fn version_routes_list_activate_and_download_old_version() {
+    let (app, tokens) = fixture();
+    let auth = token(&tokens, "teacher-1", ActorRole::Teacher);
+
+    async fn upload(
+        app: &TestRouter,
+        auth: &str,
+        hash: &str,
+        change: &str,
+        version_of: Option<&str>,
+    ) -> String {
+        let mut body = json!({
+            "name": "contract.pdf", "sizeBytes": 8, "mime": "application/pdf",
+            "contentHash": hash, "deviceId": "d", "changeId": change
+        });
+        if let Some(base) = version_of {
+            body["versionOf"] = json!(base);
+        }
+        let (status, intent) = call(
+            app,
+            Method::POST,
+            "/api/drive/uploads",
+            Some(auth),
+            Some(body),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let id = intent["uploadId"].as_str().unwrap().to_owned();
+        let (_, _) = call(
+            app,
+            Method::GET,
+            &format!("/api/drive/uploads/{id}/parts"),
+            Some(auth),
+            None,
+        )
+        .await;
+        let (status, file) = call(
+            app,
+            Method::POST,
+            &format!("/api/drive/uploads/{id}/complete"),
+            Some(auth),
+            Some(json!({ "parts": [{ "partNumber": 1, "etag": "e1" }] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        file["fileId"].as_str().unwrap().to_owned()
+    }
+
+    let v1 = upload(&app, &auth, &"a".repeat(64), "c1", None).await;
+    let v2 = upload(&app, &auth, &"b".repeat(64), "c2", Some(&v1)).await;
+
+    let (status, versions) = call(
+        &app,
+        Method::GET,
+        &format!("/api/drive/files/{v2}/versions"),
+        Some(&auth),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(versions.as_array().unwrap().len(), 2);
+    assert_eq!(versions[0]["version"], 1);
+    assert_eq!(versions[1]["version"], 2);
+
+    let (status, old) = call(
+        &app,
+        Method::GET,
+        &format!("/api/drive/files/{v2}/download-url?version=1"),
+        Some(&auth),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(old["file"]["contentHash"], "a".repeat(64));
+
+    let (status, _) = call(
+        &app,
+        Method::POST,
+        &format!("/api/drive/files/{v2}/versions"),
+        Some(&auth),
+        Some(json!({ "version": 1 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, nodes) = call(&app, Method::GET, "/api/drive/nodes", Some(&auth), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(nodes[0]["file"]["fileId"], v1);
+}
+
+fn fixture_with_encryption() -> (TestRouter, Arc<TokenService>) {
+    let key_dir = std::env::temp_dir().join(format!("netdisk-api-l3-{}", uuid::Uuid::new_v4()));
+    let keys = Arc::new(KeyRing::open(key_dir).unwrap());
+    let tokens = Arc::new(TokenService::new(
+        keys,
+        "drafftink-id".into(),
+        900,
+        3600,
+        vec!["drive".into()],
+    ));
+    let store = Arc::new(SqliteStore::open(":memory:").unwrap());
+    let caps = Arc::new(IdCapabilityAdapter::new(tokens.clone(), store));
+    let drive_keys = Arc::new(
+        netdisk_crypto::DriveKeyRing::open(
+            std::env::temp_dir().join(format!("netdisk-api-dek-{}", uuid::Uuid::new_v4())),
+        )
+        .unwrap(),
+    );
+    let service = Arc::new(
+        DriveService::new(
+            Arc::new(MemoryRepo::new()),
+            Arc::new(MemoryObjectStore::new()),
+            caps,
+        )
+        .with_encryption(drive_keys),
+    );
+    (
+        router(AppState::new(service, tokens.clone(), "drive")),
+        tokens,
+    )
+}
+
+fn fixture_with_limiter(limits: RateLimits) -> (TestRouter, Arc<TokenService>) {
+    let key_dir = std::env::temp_dir().join(format!("netdisk-api-rl-{}", uuid::Uuid::new_v4()));
+    let keys = Arc::new(KeyRing::open(key_dir).unwrap());
+    let tokens = Arc::new(TokenService::new(
+        keys,
+        "drafftink-id".into(),
+        900,
+        3600,
+        vec!["drive".into(), "im".into()],
+    ));
+    let store = Arc::new(SqliteStore::open(":memory:").unwrap());
+    let caps = Arc::new(IdCapabilityAdapter::new(tokens.clone(), store));
+    let service = Arc::new(DriveService::new(
+        Arc::new(MemoryRepo::new()),
+        Arc::new(MemoryObjectStore::new()),
+        caps,
+    ));
+    let state = AppState::new(service, tokens.clone(), "drive")
+        .with_rate_limit(Arc::new(MemoryRateLimiter::new()), limits);
+    (router(state), tokens)
+}
+
+fn upload_body(hash: &str, change: &str) -> Value {
+    json!({
+        "name": "rate.pdf", "sizeBytes": 8, "mime": "application/pdf",
+        "contentHash": hash, "deviceId": "d", "changeId": change
+    })
+}
+
+struct FailingLimiter;
+
+#[async_trait]
+impl RateLimiter for FailingLimiter {
+    async fn consume(
+        &self,
+        _key: &RateLimitKey,
+        _limit: u64,
+        _window_secs: i64,
+    ) -> NetResult<RateDecision> {
+        Err(NetError::Storage)
+    }
+}
+
+#[tokio::test]
+async fn rate_limit_returns_429_with_retry_after_and_stable_code() {
+    let (app, tokens) = fixture_with_limiter(RateLimits {
+        window_secs: 60,
+        upload: (2, 100),
+        ..RateLimits::default()
+    });
+    let auth = token(&tokens, "teacher-1", ActorRole::Teacher);
+    for change in ["c1", "c2"] {
+        let (status, _) = call(
+            &app,
+            Method::POST,
+            "/api/drive/uploads",
+            Some(&auth),
+            Some(upload_body(&"a".repeat(64), change)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/drive/uploads")
+                .header("Authorization", format!("Bearer {auth}"))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(upload_body(&"a".repeat(64), "c3").to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(response.headers()["retry-after"], "60");
+    let body: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(body["code"], "E_DRIVE_RATE_LIMITED");
+
+    // 健康检查不受限流影响。
+    let (status, _) = call(&app, Method::GET, "/health", None, None).await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn ip_dimension_limits_requests_across_different_subjects() {
+    let (app, tokens) = fixture_with_limiter(RateLimits {
+        window_secs: 60,
+        upload: (100, 2),
+        ..RateLimits::default()
+    });
+    let first = token(&tokens, "teacher-1", ActorRole::Teacher);
+    let second = token(&tokens, "teacher-2", ActorRole::Teacher);
+    for (auth, change) in [(&first, "c1"), (&second, "c2")] {
+        let (status, _) = call(
+            &app,
+            Method::POST,
+            "/api/drive/uploads",
+            Some(auth),
+            Some(upload_body(&"c".repeat(64), change)),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    // 同一 IP 下换主体也不能绕过 IP 维度限额。
+    let (status, body) = call(
+        &app,
+        Method::POST,
+        "/api/drive/uploads",
+        Some(&second),
+        Some(upload_body(&"c".repeat(64), "c3")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(body["code"], "E_DRIVE_RATE_LIMITED");
+}
+
+#[tokio::test]
+async fn limiter_backend_failure_is_fail_open_by_default_and_fail_closed_when_set() {
+    let key_dir = std::env::temp_dir().join(format!("netdisk-api-rlf-{}", uuid::Uuid::new_v4()));
+    let keys = Arc::new(KeyRing::open(key_dir).unwrap());
+    let tokens = Arc::new(TokenService::new(
+        keys,
+        "drafftink-id".into(),
+        900,
+        3600,
+        vec!["drive".into()],
+    ));
+    let cap_store = Arc::new(SqliteStore::open(":memory:").unwrap());
+    let caps = Arc::new(IdCapabilityAdapter::new(tokens.clone(), cap_store));
+    let service = Arc::new(DriveService::new(
+        Arc::new(MemoryRepo::new()),
+        Arc::new(MemoryObjectStore::new()),
+        caps,
+    ));
+    let auth = token(&tokens, "teacher-1", ActorRole::Teacher);
+
+    let open = AppState::new(service.clone(), tokens.clone(), "drive")
+        .with_rate_limit(Arc::new(FailingLimiter), RateLimits::default());
+    let (status, _) = call(
+        &router(open),
+        Method::POST,
+        "/api/drive/uploads",
+        Some(&auth),
+        Some(upload_body(&"b".repeat(64), "c1")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let closed = AppState::new(service, tokens, "drive").with_rate_limit(
+        Arc::new(FailingLimiter),
+        RateLimits {
+            fail_closed: true,
+            ..RateLimits::default()
+        },
+    );
+    let (status, body) = call(
+        &router(closed),
+        Method::POST,
+        "/api/drive/uploads",
+        Some(&auth),
+        Some(upload_body(&"b".repeat(64), "c2")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(body["code"], "E_DRIVE_RATE_LIMITED");
+}
+
+#[tokio::test]
+async fn l3_download_requires_signed_reviewer_and_share_is_forbidden() {
+    let (app, tokens) = fixture_with_encryption();
+    let auth = token(&tokens, "teacher-1", ActorRole::Teacher);
+    let reviewer = token(&tokens, "reviewer-1", ActorRole::Teacher);
+
+    let (status, intent) = call(
+        &app,
+        Method::POST,
+        "/api/drive/uploads",
+        Some(&auth),
+        Some(json!({
+            "name": "grade.pdf", "sizeBytes": 8, "mime": "application/pdf",
+            "contentHash": "9".repeat(64), "deviceId": "d", "changeId": "l3",
+            "sensitivity": "l3"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let dek = intent["encryption"]["dekB64"].as_str().unwrap().to_owned();
+    assert!(!dek.is_empty());
+    let upload_id = intent["uploadId"].as_str().unwrap().to_owned();
+    let (_, _) = call(
+        &app,
+        Method::GET,
+        &format!("/api/drive/uploads/{upload_id}/parts"),
+        Some(&auth),
+        None,
+    )
+    .await;
+    let (status, file) = call(
+        &app,
+        Method::POST,
+        &format!("/api/drive/uploads/{upload_id}/complete"),
+        Some(&auth),
+        Some(json!({ "parts": [{ "partNumber": 1, "etag": "e1" }] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let file_id = file["fileId"].as_str().unwrap().to_owned();
+
+    let (status, _) = call(
+        &app,
+        Method::GET,
+        &format!("/api/drive/files/{file_id}/download-url"),
+        Some(&auth),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let response = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(format!("/api/drive/files/{file_id}/download-url"))
+                .header("Authorization", format!("Bearer {auth}"))
+                .header("X-Drafftink-Reviewer", format!("Bearer {reviewer}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let link: Value =
+        serde_json::from_slice(&to_bytes(response.into_body(), usize::MAX).await.unwrap()).unwrap();
+    assert_eq!(link["encryption"]["dekB64"], dek);
+    assert_eq!(link["reviewerId"], "reviewer-1");
+
+    let (status, _) = call(
+        &app,
+        Method::POST,
+        "/api/drive/shares",
+        Some(&auth),
+        Some(json!({ "fileId": file_id, "permission": "viewer" })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}

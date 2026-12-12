@@ -1,0 +1,22 @@
+[package]
+name = "netdisk-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "校本网盘业务编排：上传、下载、节点、分享、审计与事件；零 FFI"
+
+[dependencies]
+netdisk-ports.workspace = true
+netdisk-domain.workspace = true
+drafftink-contracts.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+async-trait.workspace = true
+chrono.workspace = true
+uuid.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+netdisk-storage-memory.workspace = true
+netdisk-crypto.workspace = true
+tokio.workspace = true

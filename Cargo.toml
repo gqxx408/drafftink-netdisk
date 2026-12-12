@@ -1,0 +1,43 @@
+[workspace]
+resolver = "2"
+members = ["crates/*"]
+exclude = ["client"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "drafftink 校本网盘：Rust core / axum 服务端 / S3 预签名直传"
+
+[workspace.dependencies]
+netdisk-ports = { path = "crates/netdisk-ports" }
+netdisk-domain = { path = "crates/netdisk-domain" }
+netdisk-core = { path = "crates/netdisk-core" }
+netdisk-storage-memory = { path = "crates/netdisk-storage-memory" }
+netdisk-storage-pg = { path = "crates/netdisk-storage-pg" }
+netdisk-storage-redis = { path = "crates/netdisk-storage-redis" }
+netdisk-crypto = { path = "crates/netdisk-crypto" }
+netdisk-storage-s3 = { path = "crates/netdisk-storage-s3" }
+netdisk-api = { path = "crates/netdisk-api" }
+drafftink-contracts = { path = "../drafftink-contracts" }
+drafftink-id = { path = "../drafftink-id" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", default-features = false, features = ["std", "serde", "clock"] }
+thiserror = "1"
+async-trait = "0.1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
+axum = "0.8"
+tower = { version = "0.5", features = ["util"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+sha2 = "0.10"
+hex = "0.4"
+hmac = "0.12"
+urlencoding = "2"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres", "chrono"] }
+aes-gcm = "0.10"
+rand = "0.8"
+base64 = "0.22"

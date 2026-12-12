@@ -1,0 +1,19 @@
+[package]
+name = "drive-transport"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "客户端 HTTP 传输：服务端 API + 预签名直传，token 只在 Rust 层注入"
+
+[dependencies]
+drive-ports.workspace = true
+drafftink-contracts.workspace = true
+async-trait.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+url.workspace = true
+tokio.workspace = true
+
+[dev-dependencies]
+axum = "0.8"

@@ -1,0 +1,23 @@
+[package]
+name = "drafftink-drive"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "drafftink 校本网盘桌面壳：薄 command 封装与路径白名单"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri.workspace = true
+tauri-plugin-dialog.workspace = true
+drive-core.workspace = true
+drive-ports.workspace = true
+drive-storage-sqlite.workspace = true
+drive-transport.workspace = true
+drafftink-contracts.workspace = true
+tokio-util.workspace = true
+uuid.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio.workspace = true

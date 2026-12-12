@@ -1,0 +1,31 @@
+[package]
+name = "netdisk-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "校本网盘 axum 服务：鉴权、授权、元数据与事件；大文件不经过本服务"
+
+[dependencies]
+netdisk-core.workspace = true
+netdisk-ports.workspace = true
+netdisk-storage-pg.workspace = true
+netdisk-storage-s3.workspace = true
+netdisk-storage-redis.workspace = true
+netdisk-crypto.workspace = true
+drafftink-contracts.workspace = true
+drafftink-id.workspace = true
+axum.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+chrono.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+async-trait.workspace = true
+sha2.workspace = true
+hex.workspace = true
+
+[dev-dependencies]
+netdisk-storage-memory.workspace = true
+tower.workspace = true
+uuid.workspace = true

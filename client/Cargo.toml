@@ -1,0 +1,36 @@
+[workspace]
+resolver = "2"
+members = ["crates/*", "src-tauri"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "drafftink 校本网盘桌面客户端：Rust core / Tauri 2 / Vue 3"
+
+[workspace.dependencies]
+drafftink-contracts = { path = "../../drafftink-contracts" }
+drive-ports = { path = "crates/drive-ports" }
+drive-domain = { path = "crates/drive-domain" }
+drive-core = { path = "crates/drive-core" }
+drive-storage-sqlite = { path = "crates/drive-storage-sqlite" }
+drive-transport = { path = "crates/drive-transport" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = { version = "0.4", default-features = false, features = ["std", "serde", "clock"] }
+thiserror = "1"
+async-trait = "0.1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "sync", "time", "fs", "io-util"] }
+tokio-util = { version = "0.7", features = ["compat"] }
+futures = "0.3"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+rusqlite = { version = "0.32", features = ["bundled"] }
+sha2 = "0.10"
+hex = "0.4"
+base64 = "0.22"
+aes-gcm = "0.10"
+rand = "0.8"
+uuid = { version = "1", features = ["v4", "serde"] }
+url = "2"
+tauri = { version = "2", features = [] }
+tauri-plugin-dialog = "2"

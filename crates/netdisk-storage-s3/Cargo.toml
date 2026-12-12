@@ -1,0 +1,17 @@
+[package]
+name = "netdisk-storage-s3"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "S3 兼容对象存储适配器（Silo）：SigV4 预签名直传，不嵌入 Silo 源码"
+
+[dependencies]
+netdisk-ports.workspace = true
+chrono.workspace = true
+hex.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+urlencoding.workspace = true
+reqwest.workspace = true
+async-trait.workspace = true
+tracing.workspace = true

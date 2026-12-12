@@ -1,0 +1,13 @@
+[package]
+name = "netdisk-ports"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "校本网盘的 trait 与 DTO，零 I/O、零 FFI"
+
+[dependencies]
+drafftink-contracts.workspace = true
+serde.workspace = true
+chrono.workspace = true
+thiserror.workspace = true
+async-trait.workspace = true

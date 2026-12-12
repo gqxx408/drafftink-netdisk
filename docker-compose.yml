@@ -1,0 +1,104 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-netdisk}
+      POSTGRES_USER: ${POSTGRES_USER:-netdisk}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-netdisk} -d ${POSTGRES_DB:-netdisk}"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  redis:
+    image: redis:7-alpine
+    command: redis-server --appendonly yes
+    volumes:
+      - redisdata:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  silo:
+    image: ${SILO_IMAGE:-pgsty/silo:RELEASE.2026-11-12T00-00-00Z}
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${SILO_ROOT_USER:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${SILO_ROOT_PASSWORD:-change-me-long-password}
+    ports:
+      - "9000:9000"
+      - "9001:9001"
+    volumes:
+      - silodata:/data
+
+  silo-init:
+    image: ${SILO_IMAGE:-pgsty/silo:RELEASE.2026-11-12T00-00-00Z}
+    entrypoint: ["/bin/sh", "-c"]
+    command: |
+      mcli alias set local http://silo:9000 "$$SILO_ROOT_USER" "$$SILO_ROOT_PASSWORD" &&
+      mcli mb --ignore-existing local/$$SILO_BUCKET
+    environment:
+      SILO_ROOT_USER: ${SILO_ROOT_USER:-minioadmin}
+      SILO_ROOT_PASSWORD: ${SILO_ROOT_PASSWORD:-change-me-long-password}
+      SILO_BUCKET: ${SILO_BUCKET:-drafftink}
+    depends_on:
+      - silo
+    restart: on-failure
+
+  netdisk-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      additional_contexts:
+        contracts: ../drafftink-contracts
+        id: ../drafftink-id
+      # runtime = 在 Docker 里用 Rust 基础镜像编译；runtime-host = 只打包宿主机 release 二进制
+      target: ${NETDISK_BUILD_TARGET:-runtime-host}
+      args:
+        RUST_IMAGE: ${RUST_IMAGE:-rust:1-bookworm}
+        DEBIAN_IMAGE: ${DEBIAN_IMAGE:-debian:bookworm-slim}
+        # Linux/WSL 编译出的 ELF 二进制；Windows .exe 不能在 Debian 容器里运行
+        HOST_BINARY: ${HOST_BINARY:-target/release/netdisk-api}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      silo-init:
+        condition: service_completed_successfully
+    ports:
+      - "8080:8080"
+    environment:
+      NETDISK_BIND: 0.0.0.0:8080
+      DATABASE_URL: postgres://${POSTGRES_USER:-netdisk}:${POSTGRES_PASSWORD:-change-me}@postgres:5432/${POSTGRES_DB:-netdisk}
+      NETDISK_REDIS_URL: redis://redis:6379
+      NETDISK_MIGRATE: "1"
+      ID_KEY_DIR: /data/id-keys
+      NETDISK_KEY_DIR: /data/drive-keys
+      ID_ISSUER: ${ID_ISSUER:-drafftink-id}
+      NETDISK_AUDIENCE: ${NETDISK_AUDIENCE:-drive}
+      CAPABILITY_DB: /data/capability/netdisk-capabilities.db
+      SILO_ENDPOINT_HOST: http://silo:9000
+      SILO_PUBLIC_ENDPOINT_HOST: ${SILO_PUBLIC_ENDPOINT_HOST:-http://localhost:9000}
+      SILO_BUCKET: ${SILO_BUCKET:-drafftink}
+      SILO_REGION: ${SILO_REGION:-us-east-1}
+      SILO_ACCESS_KEY: ${SILO_ROOT_USER:-minioadmin}
+      SILO_SECRET_KEY: ${SILO_ROOT_PASSWORD:-change-me-long-password}
+      NETDISK_RATE_FAIL_CLOSED: ${NETDISK_RATE_FAIL_CLOSED:-0}
+    volumes:
+      - idkeys:/data/id-keys
+      - drivekeys:/data/drive-keys
+      - capabilitydb:/data/capability
+
+volumes:
+  pgdata:
+  redisdata:
+  silodata:
+  idkeys:
+  drivekeys:
+  capabilitydb:

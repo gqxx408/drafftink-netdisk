@@ -1,0 +1,12 @@
+client/node_modules
+client/dist
+client/.cargo
+.git
+.workbuddy
+*.log
+
+# 只放行宿主机已 release 编译好的 netdisk-api，避免把整个 target 打进上下文
+target/*
+!target/release
+target/release/*
+!target/release/netdisk-api
