@@ -6,7 +6,7 @@ exclude = ["client"]
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
-license = "AGPL-3.0-only"
+license = "Apache-2.0"
 description = "drafftink 校本网盘：Rust core / axum 服务端 / S3 预签名直传"
 
 [workspace.dependencies]

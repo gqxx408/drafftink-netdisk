@@ -21,6 +21,11 @@
 /minio-data/
 /s3-data/
 
+# client 是独立 workspace，但有前端依赖与构建产物
+client/node_modules/
+client/dist/
+client/src-tauri/target/
+
 # 日志与系统文件
 *.log
 .DS_Store
