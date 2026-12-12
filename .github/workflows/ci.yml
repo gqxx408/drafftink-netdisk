@@ -12,9 +12,6 @@ permissions:
 env:
   CARGO_TERM_COLOR: always
 
-defaults:
-  run:
-    working-directory: drafftink-netdisk
 
 jobs:
   verify:
@@ -28,15 +25,25 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: gqxx408/drafftink-contracts
-          path: ../drafftink-contracts
+          path: .deps/drafftink-contracts
           fetch-depth: 1
       - uses: actions/checkout@v4
         with:
           repository: gqxx408/drafftink-id
-          path: ../drafftink-id
+          path: .deps/drafftink-id
           fetch-depth: 1
 
 
+      - name: 建立 path 依赖软链
+        shell: bash
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/.."
+          if [ -d "$GITHUB_WORKSPACE/.deps/drafftink-contracts" ]; then
+            ln -sfn "$GITHUB_WORKSPACE/.deps/drafftink-contracts" "$GITHUB_WORKSPACE/../drafftink-contracts"
+          fi
+          if [ -d "$GITHUB_WORKSPACE/.deps/drafftink-id" ]; then
+            ln -sfn "$GITHUB_WORKSPACE/.deps/drafftink-id" "$GITHUB_WORKSPACE/../drafftink-id"
+          fi
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
         with:
@@ -71,15 +78,25 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: gqxx408/drafftink-contracts
-          path: ../drafftink-contracts
+          path: .deps/drafftink-contracts
           fetch-depth: 1
       - uses: actions/checkout@v4
         with:
           repository: gqxx408/drafftink-id
-          path: ../drafftink-id
+          path: .deps/drafftink-id
           fetch-depth: 1
 
 
+      - name: 建立 path 依赖软链
+        shell: bash
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/.."
+          if [ -d "$GITHUB_WORKSPACE/.deps/drafftink-contracts" ]; then
+            ln -sfn "$GITHUB_WORKSPACE/.deps/drafftink-contracts" "$GITHUB_WORKSPACE/../drafftink-contracts"
+          fi
+          if [ -d "$GITHUB_WORKSPACE/.deps/drafftink-id" ]; then
+            ln -sfn "$GITHUB_WORKSPACE/.deps/drafftink-id" "$GITHUB_WORKSPACE/../drafftink-id"
+          fi
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
         with:
