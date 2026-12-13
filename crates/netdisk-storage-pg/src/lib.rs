@@ -800,7 +800,8 @@ impl DriveRepo for PgRepo {
                     occurred_at: row.try_get("occurred_at").map_err(|_| NetError::Storage)?,
                     actor,
                     payload,
-                    causes: vec![],})
+                    causes: vec![],
+                })
             })
             .collect()
     }
