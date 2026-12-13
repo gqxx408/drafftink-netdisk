@@ -5,11 +5,16 @@
 
 pub mod dto;
 pub mod error;
+pub mod identity;
 pub mod traits;
 
 pub use dto::*;
 
 pub use error::{NetError, NetResult};
+pub use identity::{
+    IdentityMappingConfig, IdentityMappingRule, UpstreamIdentity, UpstreamProvider,
+    UpstreamProviderKind,
+};
 pub use traits::{
     CapabilityPort, DriveRepo, EncryptionPort, IdempotencyKey, IdempotencyStore, ObjectStore,
     RateDecision, RateDimension, RateLimitKey, RateLimiter,

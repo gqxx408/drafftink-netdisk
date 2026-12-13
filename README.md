@@ -114,7 +114,7 @@ Windows 主机注意：`runtime-host` 必须是 Linux ELF 二进制。请在 WSL
 3. **配额**：按角色静态预算预检，上传申请时以已完成文件总大小估算；真正的预留/结算与班级/学校三级配额留待 M3。
 4. **版本**：应用级 `drive_file_version` 表是唯一版本口径，`FileRef.version_id` 为 `vN`；`chain_id` 稳定，节点可切到任意历史版本。上传带 `versionOf` 即续写版本链（秒传也形成版本，不重复存字节）。Silo 的 `x-amz-version-id` 仅作可选元数据 `s3VersionId` 记录，**绝不依赖** Silo 的版本/对象锁能力。
 5. **Silo 合规**：只走 S3 HTTP API，不改源码、不随产品分发二进制；`ObjectStore` trait 保留可替换性。
-6. **身份**：已跟随 `drafftink-id` 切到 RS256/JWKS，与 id 共享密钥环目录并校验 `aud=drive`；上游 LDAP/OIDC/企微仍未接入。
+6. **身份**：已跟随 `drafftink-id` 切到 RS256/JWKS，与 id 共享密钥环目录并校验 `aud=drive`。上游 LDAP/OIDC/企微的**端口与映射层已就位**（`netdisk-ports/src/identity.rs`）：`UpstreamProvider` trait + `UpstreamIdentity` DTO + `IdentityMappingConfig` 默认拒绝映射（组规则优先于邮箱域，本地 actor id 加 provider 前缀，不信任上游 school_hint），5 个映射测试覆盖拒绝/优先级/撞号。真实 LDAP/OIDC/企微 provider 实现与 token 兑换端点未接（需外部服务配置），当前本地 JWT 仍只由 `drafftink-id` 签发。
 7. **限流**：axum 中间件按 `主体 + 客户端 IP` 双维度计数，任一超限返回 `E_DRIVE_RATE_LIMITED` / 429 与 `Retry-After`；上传/下载/分享/节点操作分档。验签失败的 token 按 SHA-256 摘要做匿名维度计数，绝不把 token 明文写进 Redis key。Redis 故障默认放行，开启 `NETDISK_RATE_FAIL_CLOSED=1` 时则拒绝启动/请求。健康检查不限流。
 8. **L3+ 加密**：KEK 存于独立 `NETDISK_KEY_DIR`（0600，可轮换，旧密钥保留解封在途文件），与 `ID_KEY_DIR`/Silo 凭据隔离；每文件随机 DEK，AES-256-GCM，AAD 绑定 `school_id + owner_id + content_hash`。PostgreSQL 只存封装态 `wrappedJson`、keyId 与内容 nonce，明文 DEK 只出现在授权响应且 `Debug` 脱敏。grant 自带 `aad` 字段，客户端 core 必须先用它加密字节再 PUT 到预签名 URL（已实现）；秒传复用原 DEK，不重新生成。L3+ 禁止分享卡券；下载必须有同校、不同主体且具备相应角色的复核人签名 token，审计动作串包含复核人 ID；L4 只允许校级/资产角色上传，复核收紧到教务/校管。事件正文不含敏感级、文件名或 DEK。
 9. **客户端**：前端只发 invoke，不持有 Silo 凭据、不读原始字节、不保存长期 token（仅在设置页写入一次，之后只存 Rust 层）。Tauri bridge 的路径白名单只允许应用数据目录下的 uploads/downloads，拒绝绝对路径与 `..`；大文件分片直连 Silo，字节不经过 IPC。L3+ 解密在 Rust core 内完成后再落盘。
