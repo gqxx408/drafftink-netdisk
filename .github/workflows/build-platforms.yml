@@ -148,45 +148,29 @@ jobs:
         if: ${{ env.RPM_SIGNING_KEY != '' }}
         run: |
           set -euo pipefail
-          SIGN_WRAPPER="$RUNNER_TEMP/rpm-gpg-sign.sh"
-          cat > "$SIGN_WRAPPER" <<'WRAPPER'
-          #!/bin/sh
-          set -eu
-          signature=""
-          plaintext=""
-          while [ "$#" -gt 0 ]; do
-            case "$1" in
-              -sbo|-o|-bo) signature="$2"; shift 2 ;;
-              *) plaintext="$1"; shift ;;
-            esac
-          done
-          if [ -z "$signature" ] || [ -z "$plaintext" ]; then
-            echo "unexpected rpm gpg args: $*" >&2
-            exit 2
-          fi
-          if [ -n "${RPM_SIGNING_PASSPHRASE:-}" ]; then
-            exec /usr/bin/gpg \
-              --batch --yes --no-tty --pinentry-mode loopback \
-              --passphrase "$RPM_SIGNING_PASSPHRASE" \
-              --no-secmem-warning --digest-algo sha256 \
-              -u "$RPM_SIGNING_NAME" \
-              --detach-sign --no-armor -sbo "$signature" "$plaintext"
-          fi
-          exec /usr/bin/gpg \
-            --batch --yes --no-tty --pinentry-mode loopback \
-            --no-secmem-warning --digest-algo sha256 \
-            -u "$RPM_SIGNING_NAME" \
-            --detach-sign --no-armor -sbo "$signature" "$plaintext"
-          WRAPPER
-          chmod +x "$SIGN_WRAPPER"
+          mkdir -p "$HOME/.gnupg"
+          chmod 700 "$HOME/.gnupg"
 
           cat > "$HOME/.rpmmacros" <<EOF
           %_signature gpg
           %_gpg_path ${HOME}/.gnupg
           %_gpg_name ${RPM_SIGNING_NAME}
           %__gpg /usr/bin/gpg
-          %__gpg_sign_cmd ${SIGN_WRAPPER} -sbo %{__signature_filename} %{__plaintext_filename}
           EOF
+
+          if [ -n "${RPM_SIGNING_PASSPHRASE:-}" ]; then
+            echo "allow-preset-passphrase" >> "$HOME/.gnupg/gpg-agent.conf"
+            gpgconf --kill gpg-agent
+            keygrip="$(gpg --batch --with-colons --with-keygrip --list-secret-keys "$RPM_SIGNING_NAME" \
+              | awk -F: '$1 == "grp" { print $10; exit }')"
+            test -n "$keygrip" || { echo "::error::Unable to resolve signing key grip"; exit 1; }
+            preset="$(command -v gpg-preset-passphrase || true)"
+            if [ -z "$preset" ] && [ -x /usr/lib/gnupg/gpg-preset-passphrase ]; then
+              preset=/usr/lib/gnupg/gpg-preset-passphrase
+            fi
+            test -n "$preset" || { echo "::error::gpg-preset-passphrase not found"; exit 1; }
+            printf '%s\n' "$RPM_SIGNING_PASSPHRASE" | "$preset" --preset "$keygrip"
+          fi
 
           while IFS= read -r -d '' rpm; do
             rpm --addsign "$rpm"
