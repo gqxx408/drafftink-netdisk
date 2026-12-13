@@ -148,11 +148,37 @@ jobs:
         if: ${{ env.RPM_SIGNING_KEY != '' }}
         run: |
           set -euo pipefail
+          PASS_FILE="$RUNNER_TEMP/rpm-gpg-passphrase"
+          SIGN_WRAPPER="$RUNNER_TEMP/rpm-gpg-sign.sh"
+          printf '%s\n' "$RPM_SIGNING_PASSPHRASE" > "$PASS_FILE"
+          chmod 600 "$PASS_FILE"
+          export RPM_PASSPHRASE_FILE="$PASS_FILE"
+
+          cat > "$SIGN_WRAPPER" <<'WRAPPER'
+          #!/bin/sh
+          set -eu
+          while [ "$#" -gt 0 ]; do
+            case "$1" in
+              -o|-bo) output="$2"; shift 2 ;;
+              *) input="$1"; shift ;;
+            esac
+          done
+          exec /usr/bin/gpg \
+            --batch --yes --no-tty \
+            --pinentry-mode loopback \
+            --passphrase-fd 3 \
+            --digest-algo sha256 \
+            -u "$RPM_SIGNING_NAME" \
+            --detach-sign --no-armor \
+            -o "$output" "$input" 3<"$RPM_PASSPHRASE_FILE"
+          WRAPPER
+          chmod +x "$SIGN_WRAPPER"
+
           cat > "$HOME/.rpmmacros" <<EOF
           %_gpg_name ${RPM_SIGNING_NAME}
-          %_gpg_passphrase ${RPM_SIGNING_PASSPHRASE}
-          %__gpg_sign_cmd %{__gpg} gpg --batch --yes --no-tty --pinentry-mode loopback --passphrase "%{_gpg_passphrase}" --digest-algo sha256 -u %{_gpg_name} --detach-sign --armor -o %{?_gpg_output} %{?_gpg_input}
+          %__gpg_sign_cmd ${SIGN_WRAPPER} -o %{?_gpg_output} %{?_gpg_input}
           EOF
+
           while IFS= read -r -d '' rpm; do
             rpm --addsign "$rpm"
             rpm -K "$rpm"
