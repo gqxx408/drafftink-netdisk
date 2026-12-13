@@ -117,7 +117,7 @@ where
             occurred_at: Utc::now(),
             actor: actor.clone(),
             payload,
-        };
+            causes: vec![],};
         envelope.validate()?;
         self.repo.insert_event(&envelope).await
     }
