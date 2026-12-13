@@ -1,0 +1,317 @@
+name: Build platforms
+
+on:
+  workflow_call:
+    inputs:
+      ref:
+        description: Git ref to build. Empty means the caller ref.
+        required: false
+        type: string
+        default: ""
+      require-rpm-signature:
+        description: Fail the Linux bundle job when RPM signing secrets are absent.
+        required: false
+        type: boolean
+        default: false
+    secrets:
+      RPM_SIGNING_KEY:
+        description: Base64 encoded ASCII-armored GPG private key for RPM signing.
+        required: false
+      RPM_SIGNING_PASSPHRASE:
+        description: Passphrase for RPM_SIGNING_KEY.
+        required: false
+      RPM_SIGNING_NAME:
+        description: GPG name/email used as RPM signature identity.
+        required: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows-client:
+    name: Windows client bundle
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+          fetch-depth: 1
+
+      - uses: ./.github/actions/setup-path-deps
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: client/package-lock.json
+
+      - name: Install frontend dependencies
+        working-directory: client
+        run: npm ci
+
+      - name: Build Windows bundles
+        working-directory: client
+        run: npm run tauri:build -- --target x86_64-pc-windows-msvc
+
+      - name: Verify bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          count=$(find . -path '*/bundle/*' -type f \( -name '*.msi' -o -name '*.exe' \) | wc -l)
+          test "$count" -gt 0 || { echo "No Windows bundle produced"; exit 1; }
+          echo "Windows bundle files: $count"
+
+      - name: Upload Windows bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-windows-client
+          path: |
+            **/bundle/msi/*.msi
+            **/bundle/nsis/*.exe
+          if-no-files-found: error
+          retention-days: 7
+
+  linux-client:
+    name: Linux client bundle (signed RPM)
+    runs-on: ubuntu-latest
+    env:
+      RPM_SIGNING_KEY: ${{ secrets.RPM_SIGNING_KEY }}
+      RPM_SIGNING_PASSPHRASE: ${{ secrets.RPM_SIGNING_PASSPHRASE }}
+      RPM_SIGNING_NAME: ${{ secrets.RPM_SIGNING_NAME }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+          fetch-depth: 1
+
+      - uses: ./.github/actions/setup-path-deps
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-linux-gnu
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: client/package-lock.json
+
+      - name: Install Tauri and RPM build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf \
+            rpm
+
+      - name: Install frontend dependencies
+        working-directory: client
+        run: npm ci
+
+      - name: Build Linux bundles
+        working-directory: client
+        run: npm run tauri:build -- --target x86_64-unknown-linux-gnu
+
+      - name: Require RPM signing secrets for release
+        if: ${{ inputs.require-rpm-signature }}
+        run: |
+          set -euo pipefail
+          test -n "$RPM_SIGNING_KEY" || { echo "::error::RPM_SIGNING_KEY is required for release"; exit 1; }
+          test -n "$RPM_SIGNING_NAME" || { echo "::error::RPM_SIGNING_NAME is required for release"; exit 1; }
+
+      - name: Warn when CI build is unsigned
+        if: ${{ !inputs.require-rpm-signature && env.RPM_SIGNING_KEY == '' }}
+        run: echo "::warning::RPM signing secrets absent; CI artifact will be unsigned"
+
+      - name: Import RPM signing key
+        if: ${{ env.RPM_SIGNING_KEY != '' }}
+        run: |
+          set -euo pipefail
+          echo "$RPM_SIGNING_KEY" | base64 --decode | gpg --batch --yes --import
+
+      - name: Sign RPM packages
+        if: ${{ env.RPM_SIGNING_KEY != '' }}
+        run: |
+          set -euo pipefail
+          cat > "$HOME/.rpmmacros" <<EOF
+          %_gpg_name ${RPM_SIGNING_NAME}
+          %_gpg_passphrase ${RPM_SIGNING_PASSPHRASE}
+          %__gpg_sign_cmd %{__gpg} gpg --batch --yes --no-tty --pinentry-mode loopback --passphrase "%{_gpg_passphrase}" --digest-algo sha256 -u %{_gpg_name} --detach-sign --armor -o %{?_gpg_output} %{?_gpg_input}
+          EOF
+          while IFS= read -r -d '' rpm; do
+            rpm --addsign "$rpm"
+            rpm -K "$rpm"
+          done < <(find . -path '*/bundle/rpm/*' -type f -name '*.rpm' -print0)
+
+      - name: Verify bundle
+        run: |
+          set -euo pipefail
+          count=$(find . -path '*/bundle/*' -type f \( -name '*.deb' -o -name '*.rpm' -o -name '*.AppImage' \) | wc -l)
+          test "$count" -gt 0 || { echo "No Linux bundle produced"; exit 1; }
+          echo "Linux bundle files: $count"
+
+      - name: Upload Linux bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-linux-client
+          path: |
+            **/bundle/deb/*.deb
+            **/bundle/rpm/*.rpm
+            **/bundle/appimage/*.AppImage
+          if-no-files-found: error
+          retention-days: 7
+
+  macos-client:
+    name: macOS client bundle
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+          fetch-depth: 1
+
+      - uses: ./.github/actions/setup-path-deps
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: client/package-lock.json
+
+      - name: Install frontend dependencies
+        working-directory: client
+        run: npm ci
+
+      - name: Build macOS universal bundles
+        working-directory: client
+        run: npm run tauri:build -- --target universal-apple-darwin
+
+      - name: Verify bundle
+        run: |
+          set -euo pipefail
+          count=$(find . -path '*/bundle/*' \( -name '*.dmg' -o -name '*.app' \) | wc -l)
+          test "$count" -gt 0 || { echo "No macOS bundle produced"; exit 1; }
+          echo "macOS bundle entries: $count"
+
+      - name: Upload macOS bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-macos-client
+          path: |
+            **/bundle/dmg/*.dmg
+            **/bundle/macos/*.app
+          if-no-files-found: error
+          retention-days: 7
+
+  android:
+    name: Android APK
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+          fetch-depth: 1
+
+      - uses: ./.github/actions/setup-path-deps
+
+      - name: Setup Rust for Android targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+
+      - name: Setup Java 17
+        id: java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+
+      - name: Assemble Android APK
+        working-directory: client/android
+        env:
+          JAVA_HOME: ${{ steps.java.outputs.java-home }}
+        run: gradle :app:assembleDebug --no-daemon
+
+      - name: Upload Android APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-android
+          path: client/android/app/build/outputs/apk/**/*.apk
+          if-no-files-found: error
+          retention-days: 7
+
+  server-binaries:
+    name: Server binary (${{ matrix.os_name }})
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            os_name: linux
+          - runner: windows-latest
+            os_name: windows
+          - runner: macos-latest
+            os_name: macos
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+          fetch-depth: 1
+
+      - uses: ./.github/actions/setup-path-deps
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build netdisk-api (release)
+        run: cargo build --release -p netdisk-api
+
+      - name: Package binary
+        run: |
+          set -euo pipefail
+          if [ -f target/release/netdisk-api.exe ]; then
+            BIN=netdisk-api.exe
+          else
+            BIN=netdisk-api
+          fi
+          tar -czf "netdisk-api-${{ matrix.os_name }}.tar.gz" -C target/release "$BIN"
+          ls -lh "netdisk-api-${{ matrix.os_name }}.tar.gz"
+
+      - name: Upload server binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-server-${{ matrix.os_name }}
+          path: netdisk-api-${{ matrix.os_name }}.tar.gz
+          if-no-files-found: error
+          retention-days: 7

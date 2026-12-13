@@ -1,0 +1,29 @@
+name: Setup path dependencies
+description: 拉取 drafftink-contracts / drafftink-id 并放到 Cargo path 依赖期望的父目录
+
+runs:
+  using: composite
+  steps:
+    - name: Checkout drafftink-contracts
+      uses: actions/checkout@v4
+      with:
+        repository: gqxx408/drafftink-contracts
+        path: .deps/drafftink-contracts
+        fetch-depth: 1
+
+    - name: Checkout drafftink-id
+      uses: actions/checkout@v4
+      with:
+        repository: gqxx408/drafftink-id
+        path: .deps/drafftink-id
+        fetch-depth: 1
+
+    - name: Copy to sibling paths
+      shell: bash
+      run: |
+        set -euo pipefail
+        PARENT="$(cd .. && pwd)"
+        rm -rf "$PARENT/drafftink-contracts" "$PARENT/drafftink-id"
+        cp -R ".deps/drafftink-contracts" "$PARENT/drafftink-contracts"
+        cp -R ".deps/drafftink-id" "$PARENT/drafftink-id"
+        echo "Path deps ready under $PARENT"

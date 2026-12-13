@@ -131,3 +131,11 @@ jobs:
 
       - name: Type check and build frontend
         run: npm run build
+
+  platform-builds:
+    name: Cross-platform builds
+    needs: [verify, client-verify]
+    uses: ./.github/workflows/build-platforms.yml
+    with:
+      require-rpm-signature: false
+    secrets: inherit

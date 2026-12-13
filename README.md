@@ -162,4 +162,25 @@ cargo build --workspace --release
 npm ci && npm run build                   # vue-tsc --noEmit + vite build
 ```
 
+## 发布与 tag
+
+`Release` workflow 支持手动触发（`nightly` / `stable`），自动生成并推送 tag：
+
+```
+nightly-YYYYMMDD-N
+stable-YYYYMMDD-N
+```
+
+`N` 是当天、该 channel 的构建次数，从 `1` 开始。发布产物包括 Windows MSI/EXE、Linux DEB/RPM、macOS DMG、Android APK 与三平台 `netdisk-api` 二进制；nightly 标为 prerelease。
+
+`RPM` 必须签名，发布前需要在仓库 Secrets 中配置：
+
+| Secret | 说明 |
+|---|---|
+| `RPM_SIGNING_KEY` | `gpg --armor --export-secret-keys <KEYID> | base64 -w0` 的单行结果 |
+| `RPM_SIGNING_PASSPHRASE` | 私钥口令；无口令可留空 |
+| `RPM_SIGNING_NAME` | 签名身份，通常是 `Name <email>` |
+
+普通 push 的 CI 也会跑全平台构建，但未配置签名 secret 时只产出未签名 RPM 并给出 warning；只有 Release workflow 强制要求签名 secret。
+
 测试覆盖：对象 Key 去标识化与路径穿越拒绝、角色权限矩阵、配额溢出、分片计划、幂等重放与分层回退、取消语义、哈希不一致拒绝、跨租户拒绝、秒传引用、版本链列表/激活/按版本下载/秒传续版、分享撤销即时生效、限流 429/Retry-After/IP 维度/fail-open 与 fail-closed、L3+ 密钥轮换与 AAD 篡改拒绝/双人复核/禁止分享/事件脱敏、HTTP 层鉴权/错误码/主流程与版本路由。`REDIS_URL` 指向测试实例后可运行被忽略的 Redis SET NX EX 与限流原子计数集成用例。客户端测试覆盖状态机非法迁移、分片边界、冲突命名、重试白名单、SQLite 队列与 ETag 持久化、token 注入、错误码解析、L3+ 分片加密解密与路径穿越拒绝。
