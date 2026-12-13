@@ -132,6 +132,18 @@ npm run tauri:build      # release 编译 + 打包（会先跑 npm run build）
 
 设置页的「原生选择文件」会打开系统文件对话框，Rust 层把所选文件复制到应用数据目录下的 `uploads/`（同名自动加序号，不覆盖），随后仍从该目录列表选择相对路径上传；下载可用「另存为」打开系统保存对话框，但路径被限制在 `downloads/` 白名单内。断点续传状态、分片 ETag、节点缓存与离线操作队列存在 `drive.sqlite3`（rusqlite bundled + WAL）。
 
+### Android A 阶段
+
+`client/bindings/android-uniffi` 复用同一个 `drive-core`，通过 UniFFI 暴露 `AndroidDrive` facade；Kotlin/Compose 最小壳在 `client/android`，只负责 SAF 选文件、Keystore 中的 token、进度展示与 FileProvider 打开下载文件。闭环是「SAF 选文件 → 复制进 uploads → Rust 上传 → 进度回调 → 下载进 downloads → 打开/分享」。
+
+```bash
+cd client/android
+gradle :app:assembleDebug       # preBuild 自动执行 cargo ndk release 构建
+SKIP_RUST_BUILD=1 gradle :app:assembleDebug   # 已手工放好 jniLibs 时
+```
+
+Android A 阶段不含前台服务、分享卡券 UI、版本面板与 ODF 原生渲染；详见 `client/android/README.md`。Kotlin 绑定已生成并提交，修改 Rust facade 后按该 README 刷新。
+
 ## 验证（全部 release）
 
 ```bash

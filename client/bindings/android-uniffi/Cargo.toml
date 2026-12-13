@@ -1,0 +1,20 @@
+[package]
+name = "drive-android-uniffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "drafftink 网盘 Android UniFFI facade：复用 drive-core，不把业务逻辑搬到 Kotlin"
+
+[lib]
+name = "drive_android_uniffi"
+crate-type = ["lib", "cdylib"]
+
+[dependencies]
+uniffi = { workspace = true, features = ["tokio"] }
+drafftink-contracts.workspace = true
+drive-core.workspace = true
+drive-ports.workspace = true
+drive-storage-sqlite.workspace = true
+drive-transport.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true

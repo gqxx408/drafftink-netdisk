@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/*", "src-tauri"]
+members = ["crates/*", "src-tauri", "bindings/android-uniffi", "bindings/uniffi-bindgen-cli"]
 
 [workspace.package]
 version = "0.1.0"
@@ -34,3 +34,4 @@ uuid = { version = "1", features = ["v4", "serde"] }
 url = "2"
 tauri = { version = "2", features = [] }
 tauri-plugin-dialog = "2"
+uniffi = "0.33"
