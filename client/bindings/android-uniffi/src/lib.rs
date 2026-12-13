@@ -106,13 +106,13 @@ pub struct FfiPaths {
 
 #[derive(Debug, Clone, uniffi::Error)]
 pub enum FfiError {
-    Drive { code: String, message: String },
+    Drive { code: String, detail: String },
 }
 
 impl fmt::Display for FfiError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Drive { code, message } => write!(f, "{code}: {message}"),
+            Self::Drive { code, detail } => write!(f, "{code}: {detail}"),
         }
     }
 }
@@ -123,7 +123,7 @@ impl From<DriveError> for FfiError {
     fn from(value: DriveError) -> Self {
         Self::Drive {
             code: value.code,
-            message: value.message,
+            detail: value.message,
         }
     }
 }
