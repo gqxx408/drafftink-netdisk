@@ -148,16 +148,44 @@ jobs:
         if: ${{ env.RPM_SIGNING_KEY != '' }}
         run: |
           set -euo pipefail
-          PASS_FILE="$RUNNER_TEMP/rpm-gpg-passphrase"
-          printf '%s\n' "$RPM_SIGNING_PASSPHRASE" > "$PASS_FILE"
-          chmod 600 "$PASS_FILE"
+          SIGN_WRAPPER="$RUNNER_TEMP/rpm-gpg-sign.sh"
+          cat > "$SIGN_WRAPPER" <<'WRAPPER'
+          #!/bin/sh
+          set -eu
+          signature=""
+          plaintext=""
+          while [ "$#" -gt 0 ]; do
+            case "$1" in
+              -sbo|-o|-bo) signature="$2"; shift 2 ;;
+              *) plaintext="$1"; shift ;;
+            esac
+          done
+          if [ -z "$signature" ] || [ -z "$plaintext" ]; then
+            echo "unexpected rpm gpg args: $*" >&2
+            exit 2
+          fi
+          if [ -n "${RPM_SIGNING_PASSPHRASE:-}" ]; then
+            exec /usr/bin/gpg \
+              --batch --yes --no-tty --pinentry-mode loopback \
+              --passphrase "$RPM_SIGNING_PASSPHRASE" \
+              --no-secmem-warning --digest-algo sha256 \
+              -u "$RPM_SIGNING_NAME" \
+              --detach-sign --no-armor -sbo "$signature" "$plaintext"
+          fi
+          exec /usr/bin/gpg \
+            --batch --yes --no-tty --pinentry-mode loopback \
+            --no-secmem-warning --digest-algo sha256 \
+            -u "$RPM_SIGNING_NAME" \
+            --detach-sign --no-armor -sbo "$signature" "$plaintext"
+          WRAPPER
+          chmod +x "$SIGN_WRAPPER"
 
           cat > "$HOME/.rpmmacros" <<EOF
           %_signature gpg
           %_gpg_path ${HOME}/.gnupg
           %_gpg_name ${RPM_SIGNING_NAME}
           %__gpg /usr/bin/gpg
-          %__gpg_sign_cmd %{__gpg} --batch --yes --no-tty --pinentry-mode loopback --passphrase-fd 3 --no-secmem-warning --digest-algo sha256 -u "%{_gpg_name}" --detach-sign --no-armor -sbo %{__signature_filename} %{__plaintext_filename} < /dev/null 3<${PASS_FILE}
+          %__gpg_sign_cmd ${SIGN_WRAPPER} -sbo %{__signature_filename} %{__plaintext_filename}
           EOF
 
           while IFS= read -r -d '' rpm; do
