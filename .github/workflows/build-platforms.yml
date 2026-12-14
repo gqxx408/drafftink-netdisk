@@ -174,8 +174,15 @@ jobs:
                 preset="$candidate"
               fi
             done
-            test -n "$preset" || { echo "::error::gpg-preset-passphrase not found"; exit 1; }
-            printf '%s\n' "$RPM_SIGNING_PASSPHRASE" | "$preset" --preset "$keygrip"
+            if [ -n "$preset" ]; then
+              printf '%s\n' "$RPM_SIGNING_PASSPHRASE" | "$preset" --preset "$keygrip"
+            else
+              # 无 passphrase 的签名 key 不需要预载 agent（当前 CI key 即此类）；
+              # 有些 runner 镜像不带 gpg-preset-passphrase，此时直接用 loopback 模式签名。
+              echo "::warning::gpg-preset-passphrase 不可用，改用 loopback 模式（要求 key 无 passphrase）"
+              echo "pinentry-mode loopback" >> "$HOME/.gnupg/gpg-agent.conf"
+              gpgconf --kill gpg-agent
+            fi
           fi
 
           while IFS= read -r -d '' rpm; do
