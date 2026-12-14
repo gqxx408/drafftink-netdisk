@@ -187,7 +187,7 @@ jobs:
 
           # rpm -K 从 rpm 自己的公钥库验签（不是 gpg 的 pubring），
           # 只 gpg --import 会导致签名成功但校验报 SIGNATURES NOT OK。
-          gpg --batch --armor --export "$RPM_SIGNING_NAME" | rpm --import -
+          gpg --batch --armor --export "$RPM_SIGNING_NAME" | sudo rpm --import -
           while IFS= read -r -d '' rpm; do
             rpm --addsign "$rpm"
             rpm -K "$rpm"
