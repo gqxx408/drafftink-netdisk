@@ -117,7 +117,8 @@ jobs:
             libayatana-appindicator3-dev \
             librsvg2-dev \
             patchelf \
-            rpm
+            rpm \
+            gnupg
 
       - name: Install frontend dependencies
         working-directory: client
@@ -165,9 +166,14 @@ jobs:
               | awk -F: '$1 == "grp" { print $10; exit }')"
             test -n "$keygrip" || { echo "::error::Unable to resolve signing key grip"; exit 1; }
             preset="$(command -v gpg-preset-passphrase || true)"
-            if [ -z "$preset" ] && [ -x /usr/lib/gnupg/gpg-preset-passphrase ]; then
-              preset=/usr/lib/gnupg/gpg-preset-passphrase
-            fi
+            for candidate in \
+              /usr/lib/gnupg/gpg-preset-passphrase \
+              /usr/libexec/gpg-preset-passphrase \
+              /usr/lib/x86_64-linux-gnu/gnupg/gpg-preset-passphrase; do
+              if [ -z "$preset" ] && [ -x "$candidate" ]; then
+                preset="$candidate"
+              fi
+            done
             test -n "$preset" || { echo "::error::gpg-preset-passphrase not found"; exit 1; }
             printf '%s\n' "$RPM_SIGNING_PASSPHRASE" | "$preset" --preset "$keygrip"
           fi
