@@ -18,13 +18,17 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use drafftink_contracts::{Actor, Capability, CapabilityClaims, ErrorPayload};
-use drafftink_id::{token::TokenService, IdError, SqliteStore};
-use netdisk_core::DriveService;
+use drafftink_id::{token::TokenService, IdError, KeyRing, SqliteStore};
+use netdisk_core::{DriveService, RepoIdempotency, TtlConfig};
+use netdisk_crypto::DriveKeyRing;
 use netdisk_ports::{
     error::{NetError, NetResult},
-    CapabilityPort, CreateUploadRequest, DriveRepo, NodeAction, NodeMutation, ObjectStore,
-    PartEtag, RateDimension, RateLimitKey, RateLimiter, ShareRequest,
+    CapabilityPort, CreateUploadRequest, DriveRepo, IdempotencyStore, NodeAction, NodeMutation,
+    ObjectStore, PartEtag, RateDimension, RateLimitKey, RateLimiter, ShareRequest,
 };
+use netdisk_storage_pg::PgRepo;
+use netdisk_storage_redis::{LayeredIdempotency, RedisIdempotency, RedisRateLimiter};
+use netdisk_storage_s3::S3ObjectStore;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
@@ -301,14 +305,32 @@ where
     next.run(req).await
 }
 
+/// 网关聚合用：不注册 `/health`（由网关统一提供）。
+pub fn router_no_health<R, O, C>(state: AppState<R, O, C>) -> Router
+where
+    R: DriveRepo + 'static,
+    O: ObjectStore + 'static,
+    C: CapabilityPort + 'static,
+{
+    router_inner(state, false)
+}
+
 pub fn router<R, O, C>(state: AppState<R, O, C>) -> Router
 where
     R: DriveRepo + 'static,
     O: ObjectStore + 'static,
     C: CapabilityPort + 'static,
 {
-    Router::new()
-        .route("/health", get(health))
+    router_inner(state, true)
+}
+
+fn router_inner<R, O, C>(state: AppState<R, O, C>, include_health: bool) -> Router
+where
+    R: DriveRepo + 'static,
+    O: ObjectStore + 'static,
+    C: CapabilityPort + 'static,
+{
+    let mut r = Router::new()
         .route("/api/drive/uploads", post(create_upload))
         .route("/api/drive/uploads/{id}/parts", get(presign_parts))
         .route("/api/drive/uploads/{id}/complete", post(complete_upload))
@@ -323,12 +345,15 @@ where
         .route("/api/drive/nodes/{id}/restore", post(restore_node))
         .route("/api/drive/shares", post(create_share))
         .route("/api/drive/shares/{jti}/revoke", post(revoke_share))
-        .route("/api/drive/events", get(events))
-        .layer(middleware::from_fn_with_state(
-            state.clone(),
-            rate_limit_middleware,
-        ))
-        .with_state(state)
+        .route("/api/drive/events", get(events));
+    if include_health {
+        r = r.route("/health", get(health));
+    }
+    r.layer(middleware::from_fn_with_state(
+        state.clone(),
+        rate_limit_middleware,
+    ))
+    .with_state(state)
 }
 
 async fn health() -> Json<serde_json::Value> {
@@ -697,4 +722,109 @@ where
             .await
             .map_err(ApiError)?,
     ))
+}
+
+/// 按配置组装网盘模块 Router，供独立二进制与四合一网关共用。
+///
+/// 保留所有安全红线：身份密钥环必须来自 id（绝不自行生成）、L3+ 独立密钥环、
+/// 限流 fail-closed、Redis 故障降级为仅 PG 幂等。错误统一为带稳定码的 `NetError`。
+/// 网关聚合用：不注册 `/health`，由网关统一提供。
+pub async fn build_router_for_gateway(config: &Config) -> NetResult<Router> {
+    build_router_inner(config, false).await
+}
+
+pub async fn build_router(config: &Config) -> NetResult<Router> {
+    build_router_inner(config, true).await
+}
+
+async fn build_router_inner(config: &Config, standalone: bool) -> NetResult<Router> {
+    let repo = PgRepo::connect(&config.database_url)
+        .await
+        .map_err(|_| NetError::Storage)?;
+    if config.migrate_on_start && repo.migrate().await.is_err() {
+        return Err(NetError::Storage);
+    }
+
+    let objects = S3ObjectStore::new(config.silo.clone()).map_err(|_| NetError::Storage)?;
+    let store = Arc::new(SqliteStore::open(&config.capability_db).map_err(|_| NetError::Storage)?);
+    // 网盘只验签，绝不自行生成一套密钥；没有 id 密钥环就拒绝启动。
+    if !config.key_dir.join("current.pk8").exists() {
+        tracing::error!(path = %config.key_dir.display(), "RS256 密钥环不存在，需先启动 drafftink-id");
+        return Err(NetError::Forbidden);
+    }
+    let keys = Arc::new(KeyRing::open(&config.key_dir).map_err(|_| NetError::Storage)?);
+    let tokens = Arc::new(TokenService::new(
+        keys,
+        config.issuer.clone(),
+        900,
+        3600,
+        vec![config.audience.clone()],
+    ));
+    let capabilities = Arc::new(IdCapabilityAdapter::new(tokens.clone(), store));
+    let repo = Arc::new(repo);
+    let durable: Arc<dyn IdempotencyStore> = Arc::new(RepoIdempotency::new(repo.clone()));
+    let idempotency: Arc<dyn IdempotencyStore> = match &config.redis_url {
+        Some(url) => match RedisIdempotency::new(url) {
+            Ok(redis) => match redis.ping().await {
+                Ok(()) => Arc::new(LayeredIdempotency::new(
+                    Arc::new(redis),
+                    durable,
+                    config.idempotency_secs,
+                )),
+                Err(_) => {
+                    tracing::warn!("Redis 不可用，幂等退化为仅 PG 持久层");
+                    Arc::new(LayeredIdempotency::durable_only(
+                        durable,
+                        config.idempotency_secs,
+                    ))
+                }
+            },
+            Err(_) => {
+                tracing::warn!("Redis 地址无效，幂等退化为仅 PG 持久层");
+                Arc::new(LayeredIdempotency::durable_only(
+                    durable,
+                    config.idempotency_secs,
+                ))
+            }
+        },
+        None => Arc::new(LayeredIdempotency::durable_only(
+            durable,
+            config.idempotency_secs,
+        )),
+    };
+    let drive_keys =
+        Arc::new(DriveKeyRing::open(&config.drive_key_dir).map_err(|_| NetError::Storage)?);
+    let service = Arc::new(
+        DriveService::new(repo, Arc::new(objects), capabilities)
+            .with_idempotency(idempotency)
+            .with_encryption(drive_keys)
+            .with_ttl(TtlConfig {
+                idempotency_secs: config.idempotency_secs,
+                ..TtlConfig::default()
+            }),
+    );
+    let limiter: Option<Arc<dyn RateLimiter>> = match &config.redis_url {
+        Some(url) => match RedisRateLimiter::new(url) {
+            Ok(limiter) => Some(Arc::new(limiter)),
+            Err(_) if config.limits.fail_closed => return Err(NetError::Forbidden),
+            Err(_) => {
+                tracing::warn!("限流后端不可用，放行请求");
+                None
+            }
+        },
+        None if config.limits.fail_closed => return Err(NetError::Forbidden),
+        None => {
+            tracing::warn!("未配置 Redis，限流未启用");
+            None
+        }
+    };
+    let mut state = AppState::new(service, tokens, config.audience.clone());
+    if let Some(limiter) = limiter {
+        state = state.with_rate_limit(limiter, config.limits);
+    }
+    Ok(if standalone {
+        router(state)
+    } else {
+        router_no_health(state)
+    })
 }
