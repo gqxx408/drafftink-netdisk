@@ -1,0 +1,6 @@
+target/
+.git/
+client/node_modules/
+client/dist/
+*.sqlite3
+*.db

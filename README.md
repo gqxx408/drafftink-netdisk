@@ -65,12 +65,15 @@ cargo run --release -p netdisk-api
 
 ```bash
 cp .env.example .env
-# 修改 .env 中的数据库/Silo 密码；生产把 SILO_PUBLIC_ENDPOINT_HOST 改成可达的 https 域名
-docker compose up -d --build
-docker compose logs -f netdisk-api
+# 填写 Podman 上 PG/Silo 的连接参数与密码；生产把 SILO_PUBLIC_ENDPOINT_HOST 改成可达的 https 域名
+docker compose --env-file .env run --rm silo-init   # 确认外部 Silo bucket 存在
+docker compose --env-file .env up -d --build
+docker compose --env-file .env logs -f netdisk-api
 ```
 
-Compose 启动五个服务：`netdisk-api`（:8080）、`postgres:16`、`redis:7`、`silo`（S3 :9000 / Console :9001）和一次性的 `silo-init`（建桶）。镜像最终只打包 release 二进制与 CA 证书，以非 root 用户运行。
+PG 与 Silo 默认使用 Podman 上已部署的实例：Compose 容器通过 `host.docker.internal` 访问宿主机端口（`POSTGRES_HOST` / `SILO_HOST`），直接运行二进制时改为 `localhost`。Compose 默认只启动 `netdisk-api`、Redis 和一次性的 `silo-init`；旧的 Compose 内置 PG/Silo 保留在 `local` profile 中，需要时用 `docker compose --profile local --env-file .env up -d` 启动。
+
+镜像最终只打包 release 二进制与 CA 证书，以非 root 用户运行。`.env` 含密钥且已被 `.gitignore` 排除，绝不入库。
 
 **Rust 从哪里来？** Dockerfile 分两种构建模式，由 `.env` 的 `NETDISK_BUILD_TARGET` 决定：
 
