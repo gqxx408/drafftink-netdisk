@@ -16,8 +16,9 @@ FROM ${RUST_IMAGE} AS builder
 WORKDIR /src
 
 # 两个仓库外路径依赖由 compose 的 additional_contexts 注入。
-COPY --from=contracts . ./drafftink-contracts
-COPY --from=id . ./drafftink-id
+# Cargo.toml 使用 ../drafftink-contracts / ../drafftink-id，因此必须放到 /src 的父目录。
+COPY --from=contracts . /drafftink-contracts
+COPY --from=id . /drafftink-id
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
 RUN cargo build --release --locked -p netdisk-api

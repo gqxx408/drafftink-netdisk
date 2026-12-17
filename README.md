@@ -84,6 +84,37 @@ PG 与 Silo 默认使用 Podman 上已部署的实例：Compose 容器通过 `ho
 
 Windows 主机注意：`runtime-host` 必须是 Linux ELF 二进制。请在 WSL 里执行 `cargo build --release -p netdisk-api`，不要把 `target/release/netdisk-api.exe` 打包进 Debian 镜像；或者直接用 `runtime` 模式让 Rust 基础镜像在容器里编译。
 
+### Podman 镜像
+
+本机已有 Rust 1.100.1 镜像时，先显式打 tag，再用 `--pull=never` 避免联网拉取：
+
+```bash
+podman tag docker.io/library/rust:1-bookworm localhost/rust:1.100.1
+MSYS_NO_PATHCONV=1 podman build \
+  --progress=plain --pull=never --target runtime \
+  --build-context contracts=../drafftink-contracts \
+  --build-context id=../drafftink-id \
+  --build-arg RUST_IMAGE=localhost/rust:1.100.1 \
+  --build-arg DEBIAN_IMAGE=docker.io/library/debian:bookworm-slim \
+  -t localhost/drafftink-netdisk:latest .
+```
+
+`--build-context` 提供两个父目录 path 依赖；Dockerfile 会把它们放到 `/src` 的父目录，匹配 `Cargo.toml` 中的 `../drafftink-contracts` 与 `../drafftink-id`。
+
+运行镜像时必须挂载已有的 drafftink-id RS256 密钥环，否则服务端拒绝启动（只验签，不自签）：
+
+```bash
+MSYS_NO_PATHCONV=1 podman run -d --name netdisk-api \\
+  --network host --env-file .env \\
+  -e NETDISK_BIND=0.0.0.0:8080 -e NETDISK_MIGRATE=1 \\
+  -e ID_KEY_DIR=/data/id-keys -e NETDISK_KEY_DIR=/data/drive-keys \\
+  -e CAPABILITY_DB=/data/capability/netdisk-capabilities.db \\
+  -v <id-keys-dir>:/data/id-keys:U,z \\
+  localhost/drafftink-netdisk:latest
+```
+
+Git Bash 下给 Podman 传 Linux 风格路径时加 `MSYS_NO_PATHCONV=1`，否则 `/data/...` 会被转换成 Windows 路径。`.containerignore` 已排除 `.env`、密钥与本地数据库，镜像不包含任何凭据。
+
 构建上下文是服务器目录；两个仓库外路径依赖通过 Compose 的 `additional_contexts` 注入（`../drafftink-contracts`、`../drafftink-id`），避免把父目录整个 800 MB 传进 Docker。基础镜像可用 `.env` 里的 `RUST_IMAGE` / `DEBIAN_IMAGE` 覆盖，便于使用本地镜像源；`.dockerignore` 只放行宿主机已编译的 `netdisk-api`。
 
 `SILO_ENDPOINT_HOST` 是服务端在 Docker 网络内访问 Silo 的地址（默认 `http://silo:9000`），`SILO_PUBLIC_ENDPOINT_HOST` 是下发给客户端的预签名 URL 主机（默认 `http://localhost:9000`）。两者分离的签名实现见 `netdisk-storage-s3`。本地 http 只用于开发；生产必须挂 TLS 反代、pin 固定 Silo release 并更换全部默认凭据。

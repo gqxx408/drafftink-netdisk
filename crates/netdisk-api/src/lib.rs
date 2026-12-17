@@ -738,15 +738,48 @@ pub async fn build_router(config: &Config) -> NetResult<Router> {
 }
 
 async fn build_router_inner(config: &Config, standalone: bool) -> NetResult<Router> {
-    let repo = PgRepo::connect(&config.database_url)
-        .await
-        .map_err(|_| NetError::Storage)?;
-    if config.migrate_on_start && repo.migrate().await.is_err() {
-        return Err(NetError::Storage);
+    let repo = match PgRepo::connect(&config.database_url).await {
+        Ok(repo) => repo,
+        Err(err) => {
+            tracing::error!(error = ?err, "PG 连接失败");
+            return Err(NetError::Storage);
+        }
+    };
+    if config.migrate_on_start {
+        if let Err(err) = repo.migrate().await {
+            tracing::error!(error = ?err, "PG 迁移失败");
+            return Err(NetError::Storage);
+        }
     }
 
-    let objects = S3ObjectStore::new(config.silo.clone()).map_err(|_| NetError::Storage)?;
-    let store = Arc::new(SqliteStore::open(&config.capability_db).map_err(|_| NetError::Storage)?);
+    let objects = match S3ObjectStore::new(config.silo.clone()) {
+        Ok(objects) => objects,
+        Err(err) => {
+            tracing::error!(error = ?err, "Silo 客户端初始化失败");
+            return Err(NetError::Storage);
+        }
+    };
+    if let Some(parent) = std::path::Path::new(&config.capability_db).parent() {
+        if let Err(err) = std::fs::create_dir_all(parent) {
+            tracing::error!(path = %parent.display(), error = ?err, "capability SQLite 目录创建失败");
+            return Err(NetError::Storage);
+        }
+    }
+    if let Err(err) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&config.capability_db)
+    {
+        tracing::error!(path = %config.capability_db, error = ?err, "capability SQLite 文件创建失败");
+        return Err(NetError::Storage);
+    }
+    let store = match SqliteStore::open(&config.capability_db) {
+        Ok(store) => Arc::new(store),
+        Err(err) => {
+            tracing::error!(path = %config.capability_db, error = ?err, "capability SQLite 初始化失败");
+            return Err(NetError::Storage);
+        }
+    };
     // 网盘只验签，绝不自行生成一套密钥；没有 id 密钥环就拒绝启动。
     if !config.key_dir.join("current.pk8").exists() {
         tracing::error!(path = %config.key_dir.display(), "RS256 密钥环不存在，需先启动 drafftink-id");

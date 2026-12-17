@@ -1,6 +1,15 @@
 target/
 .git/
-client/node_modules/
-client/dist/
+.github/
+.workbuddy/
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.pk8
 *.sqlite3
 *.db
+client/
+netdisk-ui/
+netdisk-ui.zip
