@@ -101,19 +101,22 @@ MSYS_NO_PATHCONV=1 podman build \
 
 `--build-context` 提供两个父目录 path 依赖；Dockerfile 会把它们放到 `/src` 的父目录，匹配 `Cargo.toml` 中的 `../drafftink-contracts` 与 `../drafftink-id`。
 
-运行镜像时必须挂载已有的 drafftink-id RS256 密钥环，否则服务端拒绝启动（只验签，不自签）：
+运行镜像时必须挂载已有的 drafftink-id RS256 密钥环，否则服务端拒绝启动（只验签，不自签）。把实际密钥环目录写进 `.env` 的 `ID_KEYS_DIR`，或先在当前 shell 导出：
 
 ```bash
+# 示例：export ID_KEYS_DIR="C:/path/to/drafftink-id-keys"
+: "${ID_KEYS_DIR:?请先设置 ID_KEYS_DIR 为 drafftink-id 密钥环目录}"
+
 MSYS_NO_PATHCONV=1 podman run -d --name netdisk-api \\
   --network host --env-file .env \\
   -e NETDISK_BIND=0.0.0.0:8080 -e NETDISK_MIGRATE=1 \\
   -e ID_KEY_DIR=/data/id-keys -e NETDISK_KEY_DIR=/data/drive-keys \\
   -e CAPABILITY_DB=/data/capability/netdisk-capabilities.db \\
-  -v <id-keys-dir>:/data/id-keys:U,z \\
+  -v "${ID_KEYS_DIR}:/data/id-keys:U,z" \\
   localhost/drafftink-netdisk:latest
 ```
 
-Git Bash 下给 Podman 传 Linux 风格路径时加 `MSYS_NO_PATHCONV=1`，否则 `/data/...` 会被转换成 Windows 路径。`.containerignore` 已排除 `.env`、密钥与本地数据库，镜像不包含任何凭据。
+不要照抄尖括号占位符：`<id-keys-dir>` 在 Bash 里会被解释成输入重定向。Git Bash 下给 Podman 传 Linux 风格路径时加 `MSYS_NO_PATHCONV=1`，否则 `/data/...` 会被转换成 Windows 路径。`.containerignore` 已排除 `.env`、密钥与本地数据库，镜像不包含任何凭据。
 
 构建上下文是服务器目录；两个仓库外路径依赖通过 Compose 的 `additional_contexts` 注入（`../drafftink-contracts`、`../drafftink-id`），避免把父目录整个 800 MB 传进 Docker。基础镜像可用 `.env` 里的 `RUST_IMAGE` / `DEBIAN_IMAGE` 覆盖，便于使用本地镜像源；`.dockerignore` 只放行宿主机已编译的 `netdisk-api`。
 
