@@ -33,3 +33,6 @@ Thumbs.db
 
 # 本地镜像归档
 /dist/
+
+# Windows 保留设备名：重定向误写产生的 NUL 文件，绝不入库。
+/NUL
