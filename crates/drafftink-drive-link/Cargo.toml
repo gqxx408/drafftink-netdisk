@@ -1,0 +1,20 @@
+[package]
+name = "drafftink-drive-link"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "跨产品网盘接入轻量客户端：把本地字节上传到校本网盘并创建分享能力（供 camera / drn 等产品复用）"
+
+[dependencies]
+drafftink-contracts.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+reqwest.workspace = true
+chrono.workspace = true
+sha2.workspace = true
+hex.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+tokio.workspace = true

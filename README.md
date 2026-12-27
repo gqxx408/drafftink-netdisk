@@ -16,7 +16,7 @@
 | M1 单文件直传 + PG 元数据 | 已完成 | 上传意图/秒传、分片预签名、完成/取消、下载 URL、文件树、审计与事件、分享卡券 |
 | M2 分片断点续传 / 版本 / 回收站 | 已完成 | Redis 幂等快路径 + PG 持久层回退；应用级版本链（列表/激活/按版本下载）；客户端 SQLite 持久化 upload_id/ETag，支持重连续传 |
 | M3 权限 / 配额 / 审计 | **已完成**：Redis 双维度限流；L3+ AES-256-GCM 封装加密、独立密钥环与轮换、禁止分享、双人复核下载与审计；RBAC+ABAC、配额预检已具备。搜索索引本产品未建立，事件正文只含 ID/哈希 |
-| M4 五产品互联 | 待实现：由 contracts 的 `FileRef` 与事件承接，各产品侧按引用拉取 |
+| M4 五产品互联 | 进行中：contracts 的 `FileRef` / `WhiteboardCardPayload` 与 `drafftink-drive-link` 轻量客户端已就绪，camera（展台拍照）与 drn（`.drn` 快照 + IM 白板快照卡）接入网盘上传/分享 |
 | M5 部署 / 监控 / 压测 | 待实现：Silo pin release、备份恢复演练、指标告警 |
 
 桌面客户端已完成：`client/` 是独立 Cargo workspace，包含 `drive-ports` / `drive-domain` / `drive-core` / `drive-storage-sqlite` / `drive-transport` / `src-tauri`（bridge）与 Vue 3 + Pinia 前端。M4/M5 仍待实现。
@@ -34,6 +34,7 @@
 | `netdisk-storage-s3` | S3 SigV4 预签名、multipart 完成/取消、HEAD | reqwest |
 | `netdisk-storage-memory` | 与生产适配器同行为的内存实现，仅测试/演示 | 内存 |
 | `netdisk-api` | axum 路由、Bearer 验签、错误码映射、可执行文件 | 装配层 |
+| `drafftink-drive-link` | 跨产品轻量客户端：上传字节（意图/秒传/预签名分片/complete → `FileRef`）并创建分享卡券；供 camera / drn 等产品复用（`DRIVE_BASE_URL` + `DRIVE_TOKEN`） | reqwest |
 
 ## 运行
 

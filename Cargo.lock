@@ -440,6 +440,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "drafftink-drive-link"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "chrono",
+ "drafftink-contracts",
+ "hex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
+ "thiserror 1.0.69",
+ "tokio",
+]
+
+[[package]]
 name = "drafftink-id"
 version = "0.1.0"
 dependencies = [
