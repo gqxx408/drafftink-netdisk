@@ -16,7 +16,7 @@
 
 ## 身份：RS256 密钥环必填
 
-`ID_KEY_DIR` 必须与 `drafftink-id` 共享同一 RS256 密钥环目录，且目录内必须已有 `current.pk8`；缺失时 `netdisk-api` 直接拒绝启动，不生成备用密钥。审计 `aud=drive` 与 issuer，验签失败返回 `E_DRIVE_UNAUTHORIZED`。卡券撤销复用身份服务的 SQLite 存储（`CAPABILITY_DB`），分享撤销必须即时生效。
+`netdisk-api` 不持有任何身份私钥材料：验签统一走共享 `drafftink-id-client`（从 `ID_BASE_URL` 的 JWKS 拉公钥），审计 `aud=drive` 与 issuer，验签失败返回 `E_DRIVE_UNAUTHORIZED`。卡券签发与撤销经身份服务 HTTP 接口代理，撤销真相源在 `drafftink-id`，分享撤销必须即时生效；`ID_SERVICE_TOKEN` 缺失时分享下载一律拒绝。
 
 ## 数据隔离：PG 强制 school_id + RLS
 

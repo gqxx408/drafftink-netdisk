@@ -39,8 +39,9 @@
 
 ```bash
 export DATABASE_URL='postgres://...@127.0.0.1:5432/netdisk'
-export ID_KEY_DIR='<drafftink-id 的 RS256 密钥环目录，必须已由身份服务生成>'
-export NETDISK_KEY_DIR='<L3+ 独立 AES KEK 目录，禁止与 ID_KEY_DIR 相同>'
+export ID_BASE_URL='http://127.0.0.1:8081'                 # drafftink-id 服务地址
+export ID_SERVICE_TOKEN='<服务账号 access token，用于查询卡券撤销状态>'
+export NETDISK_KEY_DIR='<L3+ 独立 AES KEK 目录>'
 export SILO_ENDPOINT_HOST='127.0.0.1:9000'
 export SILO_BUCKET='drafftink'
 export SILO_ACCESS_KEY='<服务端密钥管理注入>'
@@ -58,8 +59,7 @@ export NETDISK_RATE_FAIL_CLOSED=0        # Redis 故障时默认放行；严格�
 cargo run --release -p netdisk-api
 ```
 
-`CAPABILITY_DB`（默认 `./netdisk-capabilities.db`）保存与 `drafftink-id` 共用的卡券撤销记录。
-`NETDISK_AUDIENCE` 默认 `drive`，必须与身份服务签发的 `aud` 一致。身份已切至 RS256/JWKS：生产环境必须把 `drafftink-id` 的密钥环挂载到 `ID_KEY_DIR`。注意 `drafftink-id::KeyRing::open` 在目录为空时会生成新密钥，因此本地开发卷里首次启动会自签一套密钥；生产必须挂载已有密钥，避免验签信任错配。
+`NETDISK_AUDIENCE` 默认 `drive`，必须与身份服务签发的 `aud` 一致。身份验签走共享 `drafftink-id-client`：只从 `ID_BASE_URL` 拉取 JWKS 公钥验签，卡券签发与撤销全部经身份服务 HTTP 接口完成——本服务不持有任何身份私钥材料，也不留本地卡券台账，分享撤销以身份服务为真相源、即时生效。`ID_SERVICE_TOKEN` 未配置时，所有分享下载一律拒绝（无法确认撤销状态即视为已撤销）。
 
 ## Docker Compose
 
@@ -101,18 +101,16 @@ MSYS_NO_PATHCONV=1 podman build \
 
 `--build-context` 提供两个父目录 path 依赖；Dockerfile 会把它们放到 `/src` 的父目录，匹配 `Cargo.toml` 中的 `../drafftink-contracts` 与 `../drafftink-id`。
 
-运行镜像时必须挂载已有的 drafftink-id RS256 密钥环，否则服务端拒绝启动（只验签，不自签）。把实际密钥环目录写进 `.env` 的 `ID_KEYS_DIR`，或先在当前 shell 导出：
+运行镜像时不再挂载任何身份密钥目录——验签只需 `ID_BASE_URL` 可达的身份服务。服务账号令牌从密钥管理系统注入：
 
 ```bash
-# 示例：export ID_KEYS_DIR="C:/path/to/drafftink-id-keys"
-: "${ID_KEYS_DIR:?请先设置 ID_KEYS_DIR 为 drafftink-id 密钥环目录}"
+# 示例：export ID_URL="http://127.0.0.1:8081"  ID_SVC="<服务账号 token>"
 
 MSYS_NO_PATHCONV=1 podman run -d --name netdisk-api \\
   --network host --env-file .env \\
   -e NETDISK_BIND=0.0.0.0:8080 -e NETDISK_MIGRATE=1 \\
-  -e ID_KEY_DIR=/data/id-keys -e NETDISK_KEY_DIR=/data/drive-keys \\
-  -e CAPABILITY_DB=/data/capability/netdisk-capabilities.db \\
-  -v "${ID_KEYS_DIR}:/data/id-keys:U,z" \\
+  -e ID_BASE_URL="${ID_URL}" -e ID_SERVICE_TOKEN="${ID_SVC}" \\
+  -e NETDISK_KEY_DIR=/data/drive-keys \\
   localhost/drafftink-netdisk:latest
 ```
 

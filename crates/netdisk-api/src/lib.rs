@@ -18,7 +18,7 @@ use axum::{
 };
 use chrono::{DateTime, Utc};
 use drafftink_contracts::{Actor, Capability, CapabilityClaims, ErrorPayload};
-use drafftink_id::{token::TokenService, IdError, KeyRing, SqliteStore};
+use drafftink_id_client::{AuthError, IdRevocationChecker, JwksVerifier, RevocationChecker};
 use netdisk_core::{DriveService, RepoIdempotency, TtlConfig};
 use netdisk_crypto::DriveKeyRing;
 use netdisk_ports::{
@@ -71,27 +71,26 @@ impl IntoResponse for ApiError {
 
 type ApiResult<T> = Result<T, ApiError>;
 
-pub fn map_id_error(err: IdError) -> NetError {
+pub fn map_auth_error(err: AuthError) -> NetError {
     match err {
-        IdError::InvalidArgument => NetError::InvalidArgument,
-        IdError::Unauthorized | IdError::Token => NetError::Unauthorized,
-        IdError::Forbidden => NetError::Forbidden,
-        IdError::NotFound => NetError::NotFound,
-        IdError::Conflict => NetError::UploadConflict,
-        IdError::Storage | IdError::Internal => NetError::Internal,
-        _ => NetError::Internal,
+        AuthError::Unauthorized => NetError::Unauthorized,
+        AuthError::CapabilityExpired => NetError::CapabilityExpired,
+        AuthError::Internal => NetError::Internal,
     }
 }
 
-/// 用 drafftink-id 的 TokenService 完成验签与 scope 解析；能力卡券撤销状态共用身份服务表。
+/// 卡券端口：验签走共享 JWKS 客户端，签发与撤销转发 drafftink-id HTTP 接口。
+/// 撤销真相源在身份服务，本服务不留本地台账，分享撤销即时生效。
 pub struct IdCapabilityAdapter {
-    tokens: Arc<TokenService>,
-    store: Arc<SqliteStore>,
+    auth: Arc<JwksVerifier>,
+    id: Arc<IdRevocationChecker>,
+    audience: String,
 }
 
 impl IdCapabilityAdapter {
-    pub fn new(tokens: Arc<TokenService>, store: Arc<SqliteStore>) -> Self {
-        Self { tokens, store }
+    pub fn new(auth: Arc<JwksVerifier>, id: Arc<IdRevocationChecker>) -> Self {
+        let audience = auth.audience().to_owned();
+        Self { auth, id, audience }
     }
 }
 
@@ -99,49 +98,62 @@ impl IdCapabilityAdapter {
 impl CapabilityPort for IdCapabilityAdapter {
     async fn issue_share(
         &self,
-        actor: &Actor,
+        _actor: &Actor,
         file_id: &str,
         permission: Capability,
         ttl_secs: i64,
+        caller_token: &str,
     ) -> NetResult<(String, CapabilityClaims)> {
-        let (issued, claims) = self
-            .tokens
-            .issue_capability(actor, "drive", permission, Some(file_id), Some(ttl_secs))
-            .map_err(map_id_error)?;
-        self.store
-            .insert_capability(&claims, &actor.id)
-            .map_err(map_id_error)?;
-        Ok((issued.token, claims))
+        let body = serde_json::json!({
+            "audience": self.audience,
+            "permission": permission,
+            "resource": file_id,
+            "ttlSeconds": ttl_secs,
+        });
+        let response = self
+            .id
+            .issue_capability(caller_token, &body)
+            .await
+            .map_err(map_auth_error)?;
+        let token = response
+            .get("capabilityToken")
+            .and_then(serde_json::Value::as_str)
+            .ok_or(NetError::Internal)?
+            .to_owned();
+        let claims: CapabilityClaims =
+            serde_json::from_value(response.get("claims").cloned().ok_or(NetError::Internal)?)
+                .map_err(|_| NetError::Internal)?;
+        Ok((token, claims))
     }
 
     async fn verify_share(&self, token: &str, file_id: &str) -> NetResult<CapabilityClaims> {
         let claims = self
-            .tokens
-            .verify_capability(token, "drive", Some(file_id))
-            .map_err(map_id_error)?;
-        let record = self
-            .store
-            .get_capability(&claims.jti)
-            .map_err(map_id_error)?
-            .ok_or(NetError::CapabilityExpired)?;
-        if record.revoked_at.is_some() {
+            .auth
+            .verify_capability(token, &self.audience, Some(file_id))
+            .await
+            .map_err(map_auth_error)?;
+        if self
+            .id
+            .is_revoked(&claims.jti)
+            .await
+            .map_err(map_auth_error)?
+        {
             return Err(NetError::CapabilityExpired);
         }
         Ok(claims)
     }
 
-    async fn revoke_share(&self, jti: &str) -> NetResult<()> {
-        match self.store.revoke_capability(jti, Utc::now()) {
-            Ok(()) | Err(IdError::NotFound) => Ok(()),
-            Err(err) => Err(map_id_error(err)),
-        }
+    async fn revoke_share(&self, jti: &str, caller_token: &str) -> NetResult<()> {
+        self.id
+            .revoke(caller_token, jti)
+            .await
+            .map_err(map_auth_error)
     }
 }
 
 pub struct AppState<R, O, C> {
     pub service: Arc<DriveService<R, O, C>>,
-    pub tokens: Arc<TokenService>,
-    pub audience: String,
+    pub auth: Arc<JwksVerifier>,
     pub limiter: Option<Arc<dyn RateLimiter>>,
     pub limits: RateLimits,
 }
@@ -150,8 +162,7 @@ impl<R, O, C> Clone for AppState<R, O, C> {
     fn clone(&self) -> Self {
         Self {
             service: self.service.clone(),
-            tokens: self.tokens.clone(),
-            audience: self.audience.clone(),
+            auth: self.auth.clone(),
             limiter: self.limiter.clone(),
             limits: self.limits,
         }
@@ -164,15 +175,10 @@ where
     O: ObjectStore,
     C: CapabilityPort,
 {
-    pub fn new(
-        service: Arc<DriveService<R, O, C>>,
-        tokens: Arc<TokenService>,
-        audience: impl Into<String>,
-    ) -> Self {
+    pub fn new(service: Arc<DriveService<R, O, C>>, auth: Arc<JwksVerifier>) -> Self {
         Self {
             service,
-            tokens,
-            audience: audience.into(),
+            auth,
             limiter: None,
             limits: RateLimits::default(),
         }
@@ -202,7 +208,7 @@ fn bearer(headers: &HeaderMap) -> NetResult<String> {
     Ok(token.to_owned())
 }
 
-fn current_actor<R, O, C>(state: &AppState<R, O, C>, headers: &HeaderMap) -> NetResult<Actor>
+async fn current_actor<R, O, C>(state: &AppState<R, O, C>, headers: &HeaderMap) -> NetResult<Actor>
 where
     R: DriveRepo + 'static,
     O: ObjectStore,
@@ -210,9 +216,10 @@ where
 {
     let token = bearer(headers)?;
     state
-        .tokens
-        .verify_access(&token, &state.audience)
-        .map_err(map_id_error)
+        .auth
+        .verify_access(&token)
+        .await
+        .map_err(map_auth_error)
 }
 
 fn rate_action(method: &Method, path: &str) -> &'static str {
@@ -268,7 +275,7 @@ where
     let subject = if raw_token.is_empty() {
         "anonymous".to_owned()
     } else {
-        match state.tokens.verify_access(raw_token, &state.audience) {
+        match state.auth.verify_access(raw_token).await {
             Ok(actor) => actor.id,
             Err(_) => format!("anon:{}", hex::encode(Sha256::digest(raw_token.as_bytes()))),
         }
@@ -370,7 +377,7 @@ where
     O: ObjectStore,
     C: CapabilityPort,
 {
-    let actor = current_actor(&state, &headers)?;
+    let actor = current_actor(&state, &headers).await?;
     Ok(Json(
         state
             .service
@@ -390,7 +397,7 @@ where
     O: ObjectStore,
     C: CapabilityPort,
 {
-    let actor = current_actor(&state, &headers)?;
+    let actor = current_actor(&state, &headers).await?;
     Ok(Json(
         state
             .service
@@ -417,7 +424,7 @@ where
     O: ObjectStore,
     C: CapabilityPort,
 {
-    let actor = current_actor(&state, &headers)?;
+    let actor = current_actor(&state, &headers).await?;
     Ok(Json(
         state
             .service
@@ -437,7 +444,7 @@ where
     O: ObjectStore,
     C: CapabilityPort,
 {
-    let actor = current_actor(&state, &headers)?;
+    let actor = current_actor(&state, &headers).await?;
     state
         .service
         .cancel_upload(&actor, &id)
@@ -466,18 +473,17 @@ where
     O: ObjectStore,
     C: CapabilityPort,
 {
-    let actor = current_actor(&state, &headers)?;
+    let actor = current_actor(&state, &headers).await?;
     // L3+ 双人复核：第二个人必须用自己签发的 Bearer token，不能只传主体 ID。
-    let reviewer = headers
+    let reviewer_token = headers
         .get("x-drafftink-reviewer")
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("Bearer "))
-        .and_then(|token| {
-            state
-                .tokens
-                .verify_access(token.trim(), &state.audience)
-                .ok()
-        });
+        .map(|token| token.trim().to_owned());
+    let reviewer = match reviewer_token.as_deref() {
+        Some(token) => state.auth.verify_access(token).await.ok(),
+        None => None,
+    };
     Ok(Json(
         state
             .service
@@ -509,7 +515,7 @@ where
     O: ObjectStore,
     C: CapabilityPort,
 {
-    let actor = current_actor(&state, &headers)?;
+    let actor = current_actor(&state, &headers).await?;
     Ok(Json(
         state
             .service
@@ -530,7 +536,7 @@ where
     O: ObjectStore,
     C: CapabilityPort,
 {
-    let actor = current_actor(&state, &headers)?;
+    let actor = current_actor(&state, &headers).await?;
     Ok(Json(
         state
             .service
@@ -559,7 +565,7 @@ where
     O: ObjectStore,
     C: CapabilityPort,
 {
-    let actor = current_actor(&state, &headers)?;
+    let actor = current_actor(&state, &headers).await?;
     Ok(Json(
         state
             .service
@@ -594,7 +600,7 @@ where
     O: ObjectStore,
     C: CapabilityPort,
 {
-    let actor = current_actor(&state, &headers)?;
+    let actor = current_actor(&state, &headers).await?;
     let node_id = req.node_id.as_deref().unwrap_or("");
     Ok(Json(
         state
@@ -623,7 +629,7 @@ where
     O: ObjectStore,
     C: CapabilityPort,
 {
-    let actor = current_actor(&state, &headers)?;
+    let actor = current_actor(&state, &headers).await?;
     state
         .service
         .delete_node(&actor, &id)
@@ -642,7 +648,7 @@ where
     O: ObjectStore,
     C: CapabilityPort,
 {
-    let actor = current_actor(&state, &headers)?;
+    let actor = current_actor(&state, &headers).await?;
     state
         .service
         .restore_node(&actor, &id)
@@ -661,11 +667,12 @@ where
     O: ObjectStore,
     C: CapabilityPort,
 {
-    let actor = current_actor(&state, &headers)?;
+    let actor = current_actor(&state, &headers).await?;
+    let caller_token = bearer(&headers)?;
     Ok(Json(
         state
             .service
-            .create_share(&actor, req)
+            .create_share(&actor, req, &caller_token)
             .await
             .map_err(ApiError)?,
     ))
@@ -681,10 +688,11 @@ where
     O: ObjectStore,
     C: CapabilityPort,
 {
-    let actor = current_actor(&state, &headers)?;
+    let actor = current_actor(&state, &headers).await?;
+    let caller_token = bearer(&headers)?;
     state
         .service
-        .revoke_share(&actor, &jti)
+        .revoke_share(&actor, &jti, &caller_token)
         .await
         .map_err(ApiError)?;
     Ok(Json(serde_json::json!({ "revoked": true, "jti": jti })))
@@ -707,7 +715,7 @@ where
     O: ObjectStore,
     C: CapabilityPort,
 {
-    let actor = current_actor(&state, &headers)?;
+    let actor = current_actor(&state, &headers).await?;
     let since = query
         .since
         .as_deref()
@@ -726,7 +734,8 @@ where
 
 /// 按配置组装网盘模块 Router，供独立二进制与四合一网关共用。
 ///
-/// 保留所有安全红线：身份密钥环必须来自 id（绝不自行生成）、L3+ 独立密钥环、
+/// 保留所有安全红线：验签只走 drafftink-id 的 JWKS 公钥（本服务不持有任何身份
+/// 私钥材料）、卡券签发与撤销以身份服务为真相源、L3+ 独立密钥环、
 /// 限流 fail-closed、Redis 故障降级为仅 PG 幂等。错误统一为带稳定码的 `NetError`。
 /// 网关聚合用：不注册 `/health`，由网关统一提供。
 pub async fn build_router_for_gateway(config: &Config) -> NetResult<Router> {
@@ -759,41 +768,23 @@ async fn build_router_inner(config: &Config, standalone: bool) -> NetResult<Rout
             return Err(NetError::Storage);
         }
     };
-    if let Some(parent) = std::path::Path::new(&config.capability_db).parent() {
-        if let Err(err) = std::fs::create_dir_all(parent) {
-            tracing::error!(path = %parent.display(), error = ?err, "capability SQLite 目录创建失败");
-            return Err(NetError::Storage);
-        }
-    }
-    if let Err(err) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&config.capability_db)
-    {
-        tracing::error!(path = %config.capability_db, error = ?err, "capability SQLite 文件创建失败");
-        return Err(NetError::Storage);
-    }
-    let store = match SqliteStore::open(&config.capability_db) {
-        Ok(store) => Arc::new(store),
-        Err(err) => {
-            tracing::error!(path = %config.capability_db, error = ?err, "capability SQLite 初始化失败");
-            return Err(NetError::Storage);
-        }
-    };
-    // 网盘只验签，绝不自行生成一套密钥；没有 id 密钥环就拒绝启动。
-    if !config.key_dir.join("current.pk8").exists() {
-        tracing::error!(path = %config.key_dir.display(), "RS256 密钥环不存在，需先启动 drafftink-id");
-        return Err(NetError::Forbidden);
-    }
-    let keys = Arc::new(KeyRing::open(&config.key_dir).map_err(|_| NetError::Storage)?);
-    let tokens = Arc::new(TokenService::new(
-        keys,
+    // 验签只拿 JWKS 公钥；身份服务不可达时不在本地生成任何密钥兜底。
+    let auth = Arc::new(JwksVerifier::new(
+        format!(
+            "{}/.well-known/jwks.json",
+            config.id_base_url.trim_end_matches('/')
+        ),
         config.issuer.clone(),
-        900,
-        3600,
-        vec![config.audience.clone()],
+        config.audience.clone(),
     ));
-    let capabilities = Arc::new(IdCapabilityAdapter::new(tokens.clone(), store));
+    if let Err(err) = auth.refresh().await {
+        tracing::warn!(error = ?err, base = %config.id_base_url, "JWKS 预热失败，首次验签时重试");
+    }
+    let id_checker = Arc::new(IdRevocationChecker::new(
+        config.id_base_url.clone(),
+        config.id_service_token.clone(),
+    ));
+    let capabilities = Arc::new(IdCapabilityAdapter::new(auth.clone(), id_checker));
     let repo = Arc::new(repo);
     let durable: Arc<dyn IdempotencyStore> = Arc::new(RepoIdempotency::new(repo.clone()));
     let idempotency: Arc<dyn IdempotencyStore> = match &config.redis_url {
@@ -851,7 +842,7 @@ async fn build_router_inner(config: &Config, standalone: bool) -> NetResult<Rout
             None
         }
     };
-    let mut state = AppState::new(service, tokens, config.audience.clone());
+    let mut state = AppState::new(service, auth);
     if let Some(limiter) = limiter {
         state = state.with_rate_limit(limiter, config.limits);
     }

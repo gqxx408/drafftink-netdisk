@@ -1023,7 +1023,12 @@ where
 
     // ---------- 分享 ----------
 
-    pub async fn create_share(&self, actor: &Actor, req: ShareRequest) -> NetResult<ShareView> {
+    pub async fn create_share(
+        &self,
+        actor: &Actor,
+        req: ShareRequest,
+        caller_token: &str,
+    ) -> NetResult<ShareView> {
         assert_school_scope(actor, &actor.scope.school_id)?;
         let file = self
             .repo
@@ -1040,7 +1045,7 @@ where
             .clamp(60, 7 * 24 * 3600);
         let (token, claims) = self
             .capabilities
-            .issue_share(actor, &file.id, req.permission, ttl)
+            .issue_share(actor, &file.id, req.permission, ttl, caller_token)
             .await?;
         let share = ShareRecord {
             id: Uuid::new_v4().to_string(),
@@ -1073,14 +1078,19 @@ where
         })
     }
 
-    pub async fn revoke_share(&self, actor: &Actor, jti: &str) -> NetResult<()> {
+    pub async fn revoke_share(
+        &self,
+        actor: &Actor,
+        jti: &str,
+        caller_token: &str,
+    ) -> NetResult<()> {
         assert_school_scope(actor, &actor.scope.school_id)?;
         let share = self.repo.get_share(jti).await?.ok_or(NetError::NotFound)?;
         if !can_share(actor, &share.created_by) {
             return Err(NetError::Forbidden);
         }
         if share.revoked_at.is_none() {
-            self.capabilities.revoke_share(jti).await?;
+            self.capabilities.revoke_share(jti, caller_token).await?;
             self.repo.revoke_share(jti, Utc::now()).await?;
             self.audit(actor, "share.revoke", &share.file_id, "ok")
                 .await?;

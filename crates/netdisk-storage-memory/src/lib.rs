@@ -624,6 +624,7 @@ impl CapabilityPort for MemoryCapabilities {
         file_id: &str,
         permission: Capability,
         ttl_secs: i64,
+        _caller_token: &str,
     ) -> NetResult<(String, CapabilityClaims)> {
         let claims = CapabilityClaims {
             aud: "drive".to_owned(),
@@ -661,7 +662,7 @@ impl CapabilityPort for MemoryCapabilities {
         Ok(claims)
     }
 
-    async fn revoke_share(&self, jti: &str) -> NetResult<()> {
+    async fn revoke_share(&self, jti: &str, _caller_token: &str) -> NetResult<()> {
         self.revoked
             .lock()
             .expect("mutex poisoned")

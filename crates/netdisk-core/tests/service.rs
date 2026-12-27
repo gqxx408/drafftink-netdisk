@@ -206,6 +206,7 @@ async fn share_capability_can_be_revoked_immediately() {
                 permission: Capability::Viewer,
                 ttl_seconds: Some(600),
             },
+            "owner-token",
         )
         .await
         .unwrap();
@@ -214,7 +215,10 @@ async fn share_capability_can_be_revoked_immediately() {
         .await
         .is_ok());
 
-    service.revoke_share(&owner, &share.jti).await.unwrap();
+    service
+        .revoke_share(&owner, &share.jti, "owner-token")
+        .await
+        .unwrap();
     assert_eq!(
         service
             .download_url(&reader, &file_id, Some(&share.capability_token), None)
@@ -472,6 +476,7 @@ async fn l3_plus_uses_independent_keys_dual_review_and_blocks_share() {
                 permission: Capability::Viewer,
                 ttl_seconds: None,
             },
+            "owner-token",
         )
         .await
         .unwrap_err();

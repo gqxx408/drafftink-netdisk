@@ -180,8 +180,9 @@ pub trait ObjectStore: Send + Sync {
     async fn head_object(&self, object_key: &str) -> NetResult<ObjectHead>;
 }
 
-/// 能力卡券端口。由 API 层用 drafftink-id 的 TokenService + 撤销表实现，
-/// core 不直接依赖身份服务，便于测试与跨端复用。
+/// 能力卡券端口。生产实现由 API 层经 drafftink-id HTTP 接口完成签发/验签/撤销，
+/// 撤销真相源在身份服务；core 不直接依赖身份服务，便于测试与跨端复用。
+/// `caller_token` 为发起请求者的 Bearer token，身份服务据此审计与授权。
 #[async_trait]
 pub trait CapabilityPort: Send + Sync {
     async fn issue_share(
@@ -190,9 +191,10 @@ pub trait CapabilityPort: Send + Sync {
         file_id: &str,
         permission: Capability,
         ttl_secs: i64,
+        caller_token: &str,
     ) -> NetResult<(String, CapabilityClaims)>;
     async fn verify_share(&self, token: &str, file_id: &str) -> NetResult<CapabilityClaims>;
-    async fn revoke_share(&self, jti: &str) -> NetResult<()>;
+    async fn revoke_share(&self, jti: &str, caller_token: &str) -> NetResult<()>;
 }
 
 /// 限流维度。设计文档要求按主体与 IP 双维度，任一超限即拒绝。

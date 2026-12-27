@@ -68,12 +68,14 @@ impl RateLimits {
 pub struct Config {
     pub bind: String,
     pub database_url: String,
-    /// 与 drafftink-id 共享的 RS256 密钥环目录（只用于验签，不生成新密钥）。
-    pub key_dir: PathBuf,
+    /// drafftink-id 服务地址；验签走其 JWKS，卡券签发/撤销走其 HTTP 接口。
+    /// 本服务不再持有身份签名密钥或本地卡券台账。
+    pub id_base_url: String,
+    /// 查询卡券撤销状态用的服务账号 token；未配置时所有分享下载一律拒绝。
+    pub id_service_token: Option<String>,
     pub issuer: String,
     pub audience: String,
-    pub capability_db: String,
-    /// L3+ 独立 KEK 目录，必须与 ID_KEY_DIR 不同。
+    /// L3+ 独立 KEK 目录，必须与身份服务签名密钥目录不同。
     pub drive_key_dir: PathBuf,
     pub silo: SignConfig,
     /// 未设置时只用 PG 持久层；设置后 Redis 作为快路径，故障自动降级。
@@ -102,13 +104,11 @@ impl Config {
         let config = Self {
             bind: env::var("NETDISK_BIND").unwrap_or_else(|_| "127.0.0.1:8080".to_owned()),
             database_url: required("DATABASE_URL")?,
-            key_dir: env::var("ID_KEY_DIR")
-                .map(PathBuf::from)
-                .unwrap_or_else(|_| PathBuf::from("drafftink-id-keys")),
+            id_base_url: env::var("ID_BASE_URL")
+                .unwrap_or_else(|_| "http://127.0.0.1:8080".to_owned()),
+            id_service_token: env::var("ID_SERVICE_TOKEN").ok().filter(|v| !v.is_empty()),
             issuer: env::var("ID_ISSUER").unwrap_or_else(|_| "drafftink-id".to_owned()),
             audience: env::var("NETDISK_AUDIENCE").unwrap_or_else(|_| "drive".to_owned()),
-            capability_db: env::var("CAPABILITY_DB")
-                .unwrap_or_else(|_| "./netdisk-capabilities.db".to_owned()),
             drive_key_dir: env::var("NETDISK_KEY_DIR")
                 .map(PathBuf::from)
                 .unwrap_or_else(|_| PathBuf::from("./netdisk-keys")),
@@ -131,9 +131,11 @@ impl Config {
             migrate_on_start: env::var("NETDISK_MIGRATE")
                 .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),
         };
-        // 独立密钥是隔离红线：不得复用身份服务的签名密钥目录。
-        if config.drive_key_dir == config.key_dir {
-            return Err(NetError::InvalidArgument);
+        // 独立密钥是隔离红线：部署中若仍配置 ID_KEY_DIR，网盘 KEK 目录不得与其相同。
+        if let Ok(id_key_dir) = env::var("ID_KEY_DIR") {
+            if config.drive_key_dir == id_key_dir {
+                return Err(NetError::InvalidArgument);
+            }
         }
         Ok(config)
     }

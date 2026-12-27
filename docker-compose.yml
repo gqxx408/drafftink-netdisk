@@ -81,11 +81,11 @@ services:
       DATABASE_URL: postgres://${POSTGRES_USER:-myuser}:${POSTGRES_PASSWORD:-change-me}@${POSTGRES_HOST:-host.docker.internal}:${POSTGRES_PORT:-5432}/${POSTGRES_DB:-mydb}
       NETDISK_REDIS_URL: redis://redis:6379
       NETDISK_MIGRATE: "1"
-      ID_KEY_DIR: /data/id-keys
+      ID_BASE_URL: ${ID_BASE_URL:-http://host.docker.internal:8081}
+      ID_SERVICE_TOKEN: ${ID_SERVICE_TOKEN:-}
       NETDISK_KEY_DIR: /data/drive-keys
       ID_ISSUER: ${ID_ISSUER:-drafftink-id}
       NETDISK_AUDIENCE: ${NETDISK_AUDIENCE:-drive}
-      CAPABILITY_DB: /data/capability/netdisk-capabilities.db
       SILO_ENDPOINT_HOST: http://${SILO_HOST:-host.docker.internal}:${SILO_PORT:-9000}
       SILO_PUBLIC_ENDPOINT_HOST: ${SILO_PUBLIC_ENDPOINT_HOST:-http://localhost:9000}
       SILO_BUCKET: ${SILO_BUCKET:-drafftink}
@@ -94,14 +94,10 @@ services:
       SILO_SECRET_KEY: ${SILO_ROOT_PASSWORD:-change-me-long-password}
       NETDISK_RATE_FAIL_CLOSED: ${NETDISK_RATE_FAIL_CLOSED:-0}
     volumes:
-      - idkeys:/data/id-keys
       - drivekeys:/data/drive-keys
-      - capabilitydb:/data/capability
 
 volumes:
   pgdata:
   redisdata:
   silodata:
-  idkeys:
   drivekeys:
-  capabilitydb:

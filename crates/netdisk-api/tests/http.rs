@@ -1,4 +1,5 @@
-//! HTTP 层测试：真实 drafftink-id 验签 + 内存仓储，覆盖鉴权与主要路由。
+//! HTTP 层测试：进程内起真实 drafftink-id（HTTP JWKS + 卡券接口）+ 内存仓储，
+//! 覆盖鉴权、分享撤销即时生效与主要路由。网盘侧只走共享验签客户端，不再持有密钥。
 
 use std::sync::Arc;
 
@@ -8,35 +9,97 @@ use axum::{
     http::{header::CONTENT_TYPE, Method, Request, StatusCode},
 };
 use drafftink_contracts::{Actor, ActorRole, Scope};
-use drafftink_id::{token::TokenService, KeyRing, SqliteStore};
+use drafftink_id::{api, token::TokenService, KeyRing, SqliteStore};
+use drafftink_id_client::{IdRevocationChecker, JwksVerifier};
 use netdisk_api::{router, AppState, IdCapabilityAdapter, RateLimits};
 use netdisk_core::DriveService;
 use netdisk_ports::{error::NetError, NetResult, RateDecision, RateLimitKey, RateLimiter};
 use netdisk_storage_memory::{MemoryObjectStore, MemoryRateLimiter, MemoryRepo};
 use serde_json::{json, Value};
+use tokio::net::TcpListener;
 use tower::ServiceExt;
 
 type TestRouter = axum::Router;
+type TestState = AppState<MemoryRepo, MemoryObjectStore, IdCapabilityAdapter>;
 
-fn fixture() -> (TestRouter, Arc<TokenService>) {
-    let key_dir = std::env::temp_dir().join(format!("netdisk-api-test-{}", uuid::Uuid::new_v4()));
-    let keys = Arc::new(KeyRing::open(key_dir).unwrap());
+struct TestId {
+    base_url: String,
+    tokens: Arc<TokenService>,
+}
+
+/// 进程内假身份服务：真实密钥环 / TokenService / SQLite，走真实 HTTP 接口。
+async fn start_id_service(audiences: Vec<String>) -> TestId {
+    let key_dir = std::env::temp_dir().join(format!("netdisk-id-{}", uuid::Uuid::new_v4()));
     let tokens = Arc::new(TokenService::new(
-        keys,
+        Arc::new(KeyRing::open(key_dir).unwrap()),
         "drafftink-id".into(),
         900,
         3600,
-        vec!["drive".into(), "im".into()],
+        audiences.clone(),
     ));
-    let store = Arc::new(SqliteStore::open(":memory:").unwrap());
-    let caps = Arc::new(IdCapabilityAdapter::new(tokens.clone(), store));
-    let service = Arc::new(DriveService::new(
+    let config = Arc::new(drafftink_id::Config {
+        bind: "127.0.0.1:0".into(),
+        db_path: std::path::PathBuf::from(":memory:"),
+        key_dir: std::path::PathBuf::from(":memory:"),
+        issuer: "drafftink-id".into(),
+        access_ttl_secs: 900,
+        capability_ttl_secs: 3600,
+        allowed_audiences: audiences,
+    });
+    let app = api::router(api::AppState {
+        store: Arc::new(SqliteStore::open(":memory:").unwrap()),
+        tokens: tokens.clone(),
+        config,
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    TestId {
+        base_url: format!("http://{addr}"),
+        tokens,
+    }
+}
+
+/// 网盘侧组件：JWKS 验签器 + 经 id HTTP 的撤销查询 + 卡券适配器。
+async fn fixture_core(id: &TestId) -> (Arc<JwksVerifier>, Arc<IdCapabilityAdapter>) {
+    let auth = Arc::new(JwksVerifier::new(
+        format!("{}/.well-known/jwks.json", id.base_url),
+        "drafftink-id",
+        "drive",
+    ));
+    auth.refresh().await.unwrap();
+    // 服务账号 token：仅用于查询撤销状态（GET 端点接受任意已知受众的合法 token）。
+    let svc = Actor::new(
+        "drive-service",
+        ActorRole::SchoolAdmin,
+        Scope::new("school-1"),
+    );
+    let id_checker = Arc::new(IdRevocationChecker::new(
+        id.base_url.clone(),
+        Some(id.tokens.issue_access(&svc, "drive").unwrap().token),
+    ));
+    (
+        auth.clone(),
+        Arc::new(IdCapabilityAdapter::new(auth, id_checker)),
+    )
+}
+
+fn memory_service(
+    caps: Arc<IdCapabilityAdapter>,
+) -> Arc<DriveService<MemoryRepo, MemoryObjectStore, IdCapabilityAdapter>> {
+    Arc::new(DriveService::new(
         Arc::new(MemoryRepo::new()),
         Arc::new(MemoryObjectStore::new()),
         caps,
-    ));
-    let app = router(AppState::new(service, tokens.clone(), "drive"));
-    (app, tokens)
+    ))
+}
+
+async fn fixture() -> (TestRouter, Arc<TokenService>) {
+    let id = start_id_service(vec!["drive".into(), "im".into()]).await;
+    let (auth, caps) = fixture_core(&id).await;
+    (router(AppState::new(memory_service(caps), auth)), id.tokens)
 }
 
 fn token(tokens: &TokenService, id: &str, role: ActorRole) -> String {
@@ -72,7 +135,7 @@ async fn call(
 
 #[tokio::test]
 async fn unauthenticated_and_wrong_audience_are_rejected() {
-    let (app, tokens) = fixture();
+    let (app, tokens) = fixture().await;
     let (status, body) = call(&app, Method::GET, "/api/drive/nodes", None, None).await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
     assert_eq!(body["code"], "E_DRIVE_UNAUTHORIZED");
@@ -85,7 +148,7 @@ async fn unauthenticated_and_wrong_audience_are_rejected() {
 
 #[tokio::test]
 async fn upload_presign_complete_download_and_list_flow() {
-    let (app, tokens) = fixture();
+    let (app, tokens) = fixture().await;
     let auth = token(&tokens, "teacher-1", ActorRole::Teacher);
     let hash = "a".repeat(64);
 
@@ -153,7 +216,7 @@ async fn upload_presign_complete_download_and_list_flow() {
 
 #[tokio::test]
 async fn share_flow_revokes_capability_immediately() {
-    let (app, tokens) = fixture();
+    let (app, tokens) = fixture().await;
     let owner = token(&tokens, "teacher-1", ActorRole::Teacher);
     let reader = token(&tokens, "student-1", ActorRole::Student);
     let hash = "b".repeat(64);
@@ -200,7 +263,7 @@ async fn share_flow_revokes_capability_immediately() {
     let capability = share["capabilityToken"].as_str().unwrap().to_owned();
     let jti = share["jti"].as_str().unwrap().to_owned();
 
-    let (status, _) = call(
+    let (status, body) = call(
         &app,
         Method::GET,
         &format!("/api/drive/files/{file_id}/download-url?capability={capability}"),
@@ -208,7 +271,7 @@ async fn share_flow_revokes_capability_immediately() {
         None,
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(status, StatusCode::OK, "首次带卡券下载失败: {body}");
 
     let (status, _) = call(
         &app,
@@ -234,7 +297,7 @@ async fn share_flow_revokes_capability_immediately() {
 
 #[tokio::test]
 async fn invalid_payload_uses_stable_error_code() {
-    let (app, tokens) = fixture();
+    let (app, tokens) = fixture().await;
     let auth = token(&tokens, "teacher-1", ActorRole::Teacher);
     let (status, body) = call(
         &app,
@@ -253,7 +316,7 @@ async fn invalid_payload_uses_stable_error_code() {
 
 #[tokio::test]
 async fn version_routes_list_activate_and_download_old_version() {
-    let (app, tokens) = fixture();
+    let (app, tokens) = fixture().await;
     let auth = token(&tokens, "teacher-1", ActorRole::Teacher);
 
     async fn upload(
@@ -342,18 +405,9 @@ async fn version_routes_list_activate_and_download_old_version() {
     assert_eq!(nodes[0]["file"]["fileId"], v1);
 }
 
-fn fixture_with_encryption() -> (TestRouter, Arc<TokenService>) {
-    let key_dir = std::env::temp_dir().join(format!("netdisk-api-l3-{}", uuid::Uuid::new_v4()));
-    let keys = Arc::new(KeyRing::open(key_dir).unwrap());
-    let tokens = Arc::new(TokenService::new(
-        keys,
-        "drafftink-id".into(),
-        900,
-        3600,
-        vec!["drive".into()],
-    ));
-    let store = Arc::new(SqliteStore::open(":memory:").unwrap());
-    let caps = Arc::new(IdCapabilityAdapter::new(tokens.clone(), store));
+async fn fixture_with_encryption() -> (TestRouter, Arc<TokenService>) {
+    let id = start_id_service(vec!["drive".into()]).await;
+    let (auth, caps) = fixture_core(&id).await;
     let drive_keys = Arc::new(
         netdisk_crypto::DriveKeyRing::open(
             std::env::temp_dir().join(format!("netdisk-api-dek-{}", uuid::Uuid::new_v4())),
@@ -368,32 +422,15 @@ fn fixture_with_encryption() -> (TestRouter, Arc<TokenService>) {
         )
         .with_encryption(drive_keys),
     );
-    (
-        router(AppState::new(service, tokens.clone(), "drive")),
-        tokens,
-    )
+    (router(AppState::new(service, auth)), id.tokens)
 }
 
-fn fixture_with_limiter(limits: RateLimits) -> (TestRouter, Arc<TokenService>) {
-    let key_dir = std::env::temp_dir().join(format!("netdisk-api-rl-{}", uuid::Uuid::new_v4()));
-    let keys = Arc::new(KeyRing::open(key_dir).unwrap());
-    let tokens = Arc::new(TokenService::new(
-        keys,
-        "drafftink-id".into(),
-        900,
-        3600,
-        vec!["drive".into(), "im".into()],
-    ));
-    let store = Arc::new(SqliteStore::open(":memory:").unwrap());
-    let caps = Arc::new(IdCapabilityAdapter::new(tokens.clone(), store));
-    let service = Arc::new(DriveService::new(
-        Arc::new(MemoryRepo::new()),
-        Arc::new(MemoryObjectStore::new()),
-        caps,
-    ));
-    let state = AppState::new(service, tokens.clone(), "drive")
+async fn fixture_with_limiter(limits: RateLimits) -> (TestRouter, Arc<TokenService>) {
+    let id = start_id_service(vec!["drive".into(), "im".into()]).await;
+    let (auth, caps) = fixture_core(&id).await;
+    let state: TestState = AppState::new(memory_service(caps), auth)
         .with_rate_limit(Arc::new(MemoryRateLimiter::new()), limits);
-    (router(state), tokens)
+    (router(state), id.tokens)
 }
 
 fn upload_body(hash: &str, change: &str) -> Value {
@@ -423,7 +460,8 @@ async fn rate_limit_returns_429_with_retry_after_and_stable_code() {
         window_secs: 60,
         upload: (2, 100),
         ..RateLimits::default()
-    });
+    })
+    .await;
     let auth = token(&tokens, "teacher-1", ActorRole::Teacher);
     for change in ["c1", "c2"] {
         let (status, _) = call(
@@ -467,7 +505,8 @@ async fn ip_dimension_limits_requests_across_different_subjects() {
         window_secs: 60,
         upload: (100, 2),
         ..RateLimits::default()
-    });
+    })
+    .await;
     let first = token(&tokens, "teacher-1", ActorRole::Teacher);
     let second = token(&tokens, "teacher-2", ActorRole::Teacher);
     for (auth, change) in [(&first, "c1"), (&second, "c2")] {
@@ -496,37 +535,24 @@ async fn ip_dimension_limits_requests_across_different_subjects() {
 
 #[tokio::test]
 async fn limiter_backend_failure_is_fail_open_by_default_and_fail_closed_when_set() {
-    let key_dir = std::env::temp_dir().join(format!("netdisk-api-rlf-{}", uuid::Uuid::new_v4()));
-    let keys = Arc::new(KeyRing::open(key_dir).unwrap());
-    let tokens = Arc::new(TokenService::new(
-        keys,
-        "drafftink-id".into(),
-        900,
-        3600,
-        vec!["drive".into()],
-    ));
-    let cap_store = Arc::new(SqliteStore::open(":memory:").unwrap());
-    let caps = Arc::new(IdCapabilityAdapter::new(tokens.clone(), cap_store));
-    let service = Arc::new(DriveService::new(
-        Arc::new(MemoryRepo::new()),
-        Arc::new(MemoryObjectStore::new()),
-        caps,
-    ));
-    let auth = token(&tokens, "teacher-1", ActorRole::Teacher);
+    let id = start_id_service(vec!["drive".into()]).await;
+    let (auth, caps) = fixture_core(&id).await;
+    let service = memory_service(caps);
+    let auth_token = token(&id.tokens, "teacher-1", ActorRole::Teacher);
 
-    let open = AppState::new(service.clone(), tokens.clone(), "drive")
+    let open: TestState = AppState::new(service.clone(), auth.clone())
         .with_rate_limit(Arc::new(FailingLimiter), RateLimits::default());
     let (status, _) = call(
         &router(open),
         Method::POST,
         "/api/drive/uploads",
-        Some(&auth),
+        Some(&auth_token),
         Some(upload_body(&"b".repeat(64), "c1")),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
 
-    let closed = AppState::new(service, tokens, "drive").with_rate_limit(
+    let closed: TestState = AppState::new(service, auth).with_rate_limit(
         Arc::new(FailingLimiter),
         RateLimits {
             fail_closed: true,
@@ -537,7 +563,7 @@ async fn limiter_backend_failure_is_fail_open_by_default_and_fail_closed_when_se
         &router(closed),
         Method::POST,
         "/api/drive/uploads",
-        Some(&auth),
+        Some(&auth_token),
         Some(upload_body(&"b".repeat(64), "c2")),
     )
     .await;
@@ -547,7 +573,7 @@ async fn limiter_backend_failure_is_fail_open_by_default_and_fail_closed_when_se
 
 #[tokio::test]
 async fn l3_download_requires_signed_reviewer_and_share_is_forbidden() {
-    let (app, tokens) = fixture_with_encryption();
+    let (app, tokens) = fixture_with_encryption().await;
     let auth = token(&tokens, "teacher-1", ActorRole::Teacher);
     let reviewer = token(&tokens, "reviewer-1", ActorRole::Teacher);
 
