@@ -214,6 +214,11 @@ jobs:
   macos-client:
     name: macOS client bundle
     runs-on: macos-latest
+    # 免费额度下 macOS hosted runner 通常只有 1 个：与 server-binaries 共享并发组，
+    # 让两个 macOS job 串行排队，避免同时抢 runner 导致 15 分钟 "not acquired" 失败。
+    concurrency:
+      group: macos-runner-${{ github.ref }}
+      cancel-in-progress: false
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -304,6 +309,9 @@ jobs:
   server-binaries:
     name: Server binary (${{ matrix.os_name }})
     runs-on: ${{ matrix.runner }}
+    concurrency:
+      group: macos-runner-${{ github.ref }}
+      cancel-in-progress: false
     strategy:
       fail-fast: false
       matrix:
