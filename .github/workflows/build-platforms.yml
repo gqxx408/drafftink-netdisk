@@ -214,11 +214,6 @@ jobs:
   macos-client:
     name: macOS client bundle
     runs-on: macos-latest
-    # 免费额度下 macOS hosted runner 通常只有 1 个：与 server-binaries 共享并发组，
-    # 让两个 macOS job 串行排队，避免同时抢 runner 导致 15 分钟 "not acquired" 失败。
-    concurrency:
-      group: macos-runner-${{ github.ref }}
-      cancel-in-progress: false
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -309,9 +304,6 @@ jobs:
   server-binaries:
     name: Server binary (${{ matrix.os_name }})
     runs-on: ${{ matrix.runner }}
-    concurrency:
-      group: macos-runner-${{ github.ref }}
-      cancel-in-progress: false
     strategy:
       fail-fast: false
       matrix:
@@ -320,8 +312,6 @@ jobs:
             os_name: linux
           - runner: windows-latest
             os_name: windows
-          - runner: macos-latest
-            os_name: macos
     defaults:
       run:
         shell: bash
@@ -356,5 +346,43 @@ jobs:
         with:
           name: dist-server-${{ matrix.os_name }}
           path: netdisk-api-${{ matrix.os_name }}.tar.gz
+          if-no-files-found: error
+          retention-days: 7
+
+  # 免费额度下 macOS hosted runner 通常只有 1 个；显式排在 macOS 客户端打包之后，
+  # 避免两个 macOS job 同时抢 runner 导致 15 分钟 "not acquired" 失败。
+  server-binary-macos:
+    name: Server binary (macos)
+    needs: macos-client
+    runs-on: macos-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+          fetch-depth: 1
+
+      - uses: ./.github/actions/setup-path-deps
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build netdisk-api (release)
+        run: cargo build --release -p netdisk-api
+
+      - name: Package binary
+        run: |
+          set -euo pipefail
+          tar -czf "netdisk-api-macos.tar.gz" -C target/release netdisk-api
+          ls -lh "netdisk-api-macos.tar.gz"
+
+      - name: Upload server binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-server-macos
+          path: netdisk-api-macos.tar.gz
           if-no-files-found: error
           retention-days: 7
