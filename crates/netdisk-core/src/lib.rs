@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use chrono::{Duration, Utc};
-use drafftink_contracts::{Actor, EventEnvelope, EventPayload, FileRef, SCHEMA_VERSION};
+use drafftink_contracts::{Actor, ActorRole, EventEnvelope, EventPayload, FileRef, SCHEMA_VERSION};
 use netdisk_domain::{
     assert_dual_review, assert_school_scope, audit_detail_hash, can_download, can_mutate_node,
     can_share, can_upload, can_upload_sensitivity, ensure_quota, is_content_hash, is_valid_mime,
@@ -851,6 +851,60 @@ where
             file: Self::file_ref(&file, jti),
             encryption,
             reviewer_id: reviewer.map(|r| r.id.clone()),
+        })
+    }
+
+    /// 仅凭分享能力卡券签发短时下载 URL（无需 Bearer 身份 token）：供 IM 白板快照卡
+    /// 等跨产品深链在接收端直接拉取不可变快照。
+    ///
+    /// 闸门沿用 `download_url_with_review`：验签 + 受众/资源绑定 + 撤销即时生效 +
+    /// 学校数据域隔离；L3+ 需双人复核与封装解密，不接受仅凭卡券直下。
+    pub async fn download_url_by_capability(
+        &self,
+        capability_token: &str,
+        file_id: &str,
+    ) -> NetResult<DownloadLink> {
+        let claims = self
+            .capabilities
+            .verify_share(capability_token, file_id)
+            .await?;
+        let school = &claims.scope.school_id;
+        let file = self
+            .repo
+            .get_file(school, file_id)
+            .await?
+            .ok_or(NetError::NotFound)?;
+        if !claims.scope.allows_school(&file.school_id) {
+            return Err(NetError::ScopeDenied);
+        }
+        let record = self
+            .repo
+            .get_share(&claims.jti)
+            .await?
+            .ok_or(NetError::CapabilityExpired)?;
+        if record.revoked_at.is_some() || record.file_id != file_id {
+            return Err(NetError::CapabilityExpired);
+        }
+        if file.sensitivity.requires_encryption() {
+            return Err(NetError::Forbidden);
+        }
+        let (url, expires_at) = self
+            .objects
+            .presign_download(&file.object_key, self.ttl.download_secs)
+            .await?;
+        let actor = Actor {
+            id: claims.sub.clone(),
+            role: ActorRole::Student,
+            scope: claims.scope.clone(),
+        };
+        self.audit(&actor, "download:capability", file_id, "signed")
+            .await?;
+        Ok(DownloadLink {
+            url,
+            expires_at,
+            file: Self::file_ref(&file, Some(claims.jti)),
+            encryption: None,
+            reviewer_id: None,
         })
     }
 

@@ -133,6 +133,7 @@ MSYS_NO_PATHCONV=1 podman run -d --name netdisk-api \\
 | POST | `/api/drive/uploads/{id}/complete` | 提交 ETag 列表；复核大小与哈希后落库并发布事件 |
 | POST | `/api/drive/uploads/{id}/cancel` | 取消未完成上传，调用 S3 AbortMultipartUpload；幂等 |
 | GET | `/api/drive/files/{id}/download-url` | 短时下载 URL，可带 `?capability=<jwt>` 与 `?version=<n>`；L3+ 必须额外带 `X-Drafftink-Reviewer: Bearer <复核人 token>` |
+| GET | `/api/drive/files/{id}/share-download?capability=<jwt>` | **免 Bearer** 仅凭分享能力卡券换短时下载 URL（供 IM 白板快照卡深链接收端直接拉取快照）；校验资源绑定、学校数据域、撤销即时生效，L3+ 拒绝 |
 | GET | `/api/drive/files/{id}/versions` | 列出版本链（`chainId` 稳定，逐版返回 `fileId`/哈希/元数据） |
 | POST | `/api/drive/files/{id}/versions` | `{ "version": n }` 激活历史版本；旧版本对象保留可再次切回 |
 | GET | `/api/drive/nodes` | 目录列表，支持 `parentId/includeDeleted/limit/offset` |

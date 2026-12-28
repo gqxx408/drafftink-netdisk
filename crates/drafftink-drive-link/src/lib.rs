@@ -183,6 +183,14 @@ struct PartEtag {
 }
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DownloadLink {
+    url: String,
+    file: FileRef,
+    encryption: Option<Value>,
+}
+
+#[derive(Deserialize)]
 struct ErrorPayload {
     code: String,
     message: String,
@@ -225,6 +233,27 @@ impl DriveLinkClient {
         Self::new(DriveLinkConfig::from_env()?, device_id)
     }
 
+    /// 只凭分享能力卡券下载/打开快照的客户端：无需配置 `DRIVE_TOKEN`（接收端免登录）。
+    pub fn capability_only(
+        base_url: impl Into<String>,
+        device_id: impl Into<String>,
+    ) -> Result<Self, LinkError> {
+        let base_url = base_url.into().trim().trim_end_matches('/').to_owned();
+        if base_url.is_empty() {
+            return Err(LinkError::Config("DRIVE_BASE_URL 不能为空".into()));
+        }
+        let http = Client::builder()
+            .timeout(Duration::from_secs(60))
+            .build()
+            .map_err(|_| LinkError::Network("HTTP 客户端初始化失败".into()))?;
+        Ok(Self {
+            http,
+            base_url,
+            token: String::new(),
+            device_id: device_id.into(),
+        })
+    }
+
     fn url(&self, path: &str) -> String {
         format!("{}/{}", self.base_url, path.trim_start_matches('/'))
     }
@@ -262,8 +291,12 @@ impl DriveLinkClient {
     }
 
     async fn send<T: DeserializeOwned>(&self, builder: RequestBuilder) -> Result<T, LinkError> {
+        let builder = if self.token.is_empty() {
+            builder
+        } else {
+            builder.bearer_auth(&self.token)
+        };
         let response = builder
-            .bearer_auth(&self.token)
             .send()
             .await
             .map_err(|e| LinkError::Network(format!("网络请求失败: {e}")))?;
@@ -454,6 +487,90 @@ impl DriveLinkClient {
         };
         Ok(UploadOutcome { file, share })
     }
+
+    /// 仅凭分享能力卡券下载网盘文件字节（无需 Bearer 身份 token）。
+    ///
+    /// 先换短时预签名下载 URL，再直连对象存储取字节，按 `FileRef.content_hash`
+    /// 及调用方提供的 `expected_sha256`（如白板卡 `docHash`）双重校验内容完整性。
+    pub async fn download_with_capability(
+        &self,
+        file_id: &str,
+        capability_token: &str,
+        expected_sha256: Option<&str>,
+    ) -> Result<Vec<u8>, LinkError> {
+        if file_id.trim().is_empty() || capability_token.trim().is_empty() {
+            return Err(LinkError::Config("file_id 与 capability 不能为空".into()));
+        }
+        if let Some(expected) = expected_sha256 {
+            if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(LinkError::Config(
+                    "expected_sha256 必须是 64 位十六进制 SHA-256".into(),
+                ));
+            }
+        }
+        let url = format!(
+            "{}?capability={}",
+            self.url(&format!("api/drive/files/{file_id}/share-download")),
+            urlencode(capability_token)
+        );
+        let link: DownloadLink = self.send(self.http.get(url)).await?;
+        if link.encryption.is_some() {
+            return Err(LinkError::Protocol(
+                "L3+ 加密文件需独立解密流程，轻量客户端不支持".into(),
+            ));
+        }
+        if link.file.file_id != file_id {
+            return Err(LinkError::Protocol(
+                "下载响应的 FileRef 与请求 file_id 不一致".into(),
+            ));
+        }
+        let response = self
+            .http
+            .get(&link.url)
+            .send()
+            .await
+            .map_err(|_| LinkError::Network("对象存储下载失败".into()))?;
+        if !response.status().is_success() {
+            return Err(LinkError::Server {
+                status: response.status().as_u16(),
+                code: "E_DRIVE_DOWNLOAD_FAILED".into(),
+                message: format!("下载被拒绝（HTTP {}）", response.status().as_u16()),
+            });
+        }
+        let bytes = response
+            .bytes()
+            .await
+            .map_err(|_| LinkError::Network("读取下载内容失败".into()))?
+            .to_vec();
+        let actual = sha256_hex(&bytes);
+        if actual != link.file.content_hash {
+            return Err(LinkError::Protocol(format!(
+                "下载内容与网盘 FileRef.content_hash 不符: 期望 {}, 实际 {}",
+                link.file.content_hash, actual
+            )));
+        }
+        if let Some(expected) = expected_sha256 {
+            if actual != expected {
+                return Err(LinkError::Protocol(format!(
+                    "下载内容与深链 docHash 不符: 期望 {expected}, 实际 {actual}"
+                )));
+            }
+        }
+        Ok(bytes)
+    }
+}
+
+fn urlencode(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for b in raw.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char)
+            }
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -796,5 +913,132 @@ mod tests {
                 c.upload_bytes(UploadFile::new("x.jpg", "image/png", b"a").with_sensitivity("l9"))
             )
             .is_err());
+    }
+
+    #[derive(Default)]
+    struct CapMockState {
+        bytes: Vec<u8>,
+        encrypted: bool,
+        seen_capability: Mutex<Option<String>>,
+        seen_bearer: Mutex<Option<String>>,
+    }
+
+    async fn spawn_capability_mock(encrypted: bool, bytes: Vec<u8>) -> (String, Arc<CapMockState>) {
+        let state = Arc::new(CapMockState {
+            bytes,
+            encrypted,
+            ..Default::default()
+        });
+        let app = Router::new()
+            .route(
+                "/api/drive/files/{id}/share-download",
+                get(
+                    |State(st): State<Arc<CapMockState>>,
+                     headers: HeaderMap,
+                     axum::extract::Query(q): axum::extract::Query<
+                        std::collections::HashMap<String, String>,
+                     >| async move {
+                        *st.seen_bearer.lock().unwrap() = headers
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::to_owned);
+                        let cap = q.get("capability").cloned().unwrap_or_default();
+                        *st.seen_capability.lock().unwrap() = Some(cap.clone());
+                        if cap.is_empty() {
+                            return (
+                                StatusCode::UNAUTHORIZED,
+                                Json(serde_json::json!({"code":"E_DRIVE_UNAUTHORIZED","message":"missing capability"})),
+                            );
+                        }
+                        let host = headers
+                            .get("host")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("127.0.0.1")
+                            .to_string();
+                        (
+                            StatusCode::OK,
+                            Json(serde_json::json!({
+                                "url": format!("http://{host}/s3/download/file-1"),
+                                "expiresAt": "2026-12-28T00:00:00Z",
+                                "file": {
+                                    "fileId": "file-1",
+                                    "objectKey": "d/school-1/ab/cd/board.drn",
+                                    "contentHash": sha256_hex(&st.bytes),
+                                    "sizeBytes": st.bytes.len() as u64,
+                                    "mime": "application/x-drn"
+                                },
+                                "encryption": if st.encrypted { Some(serde_json::json!({"algorithm":"AES-256-GCM"})) } else { None }
+                            })),
+                        )
+                    },
+                ),
+            )
+            .route(
+                "/s3/download/{id}",
+                get(|State(st): State<Arc<CapMockState>>| async move {
+                    st.bytes.clone()
+                }),
+            )
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        (format!("http://{addr}"), state)
+    }
+
+    #[tokio::test]
+    async fn capability_only_download_verifies_hash_and_needs_no_bearer() {
+        let snapshot = b"DRN\x00snapshot-bytes".to_vec();
+        let expected = sha256_hex(&snapshot);
+        let (base, state) = spawn_capability_mock(false, snapshot.clone()).await;
+        let c = DriveLinkClient::capability_only(&base, "drn-receiver").unwrap();
+        let got = c
+            .download_with_capability("file-1", "cap+jti/1", Some(&expected))
+            .await
+            .unwrap();
+        assert_eq!(got, snapshot);
+        assert_eq!(
+            state.seen_capability.lock().unwrap().as_deref(),
+            Some("cap+jti/1")
+        );
+        assert!(
+            state.seen_bearer.lock().unwrap().is_none(),
+            "免登录下载不应带 Bearer"
+        );
+    }
+
+    #[tokio::test]
+    async fn capability_download_rejects_hash_mismatch_and_encrypted_files() {
+        let snapshot = b"DRN\x00snapshot".to_vec();
+        let (base, _) = spawn_capability_mock(false, snapshot.clone()).await;
+        let c = DriveLinkClient::capability_only(&base, "drn").unwrap();
+        let err = c
+            .download_with_capability("file-1", "cap", Some(&"0".repeat(64)))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, LinkError::Protocol(_)));
+        assert!(err.to_string().contains("docHash"));
+
+        let (base2, _) = spawn_capability_mock(true, snapshot).await;
+        let c2 = DriveLinkClient::capability_only(&base2, "drn").unwrap();
+        let err2 = c2
+            .download_with_capability("file-1", "cap", None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err2, LinkError::Protocol(_)));
+        assert!(err2.to_string().contains("L3+"));
+    }
+
+    #[tokio::test]
+    async fn capability_download_rejects_missing_capability() {
+        let (base, _) = spawn_capability_mock(false, b"data".to_vec()).await;
+        let c = DriveLinkClient::capability_only(&base, "drn").unwrap();
+        let err = c
+            .download_with_capability("file-1", "", None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, LinkError::Config(_)));
     }
 }

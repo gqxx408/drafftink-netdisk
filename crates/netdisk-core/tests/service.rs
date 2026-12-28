@@ -229,6 +229,63 @@ async fn share_capability_can_be_revoked_immediately() {
 }
 
 #[tokio::test]
+async fn capability_only_download_checks_revocation_and_resource_binding() {
+    let (service, _, _) = fixture();
+    let owner = actor(ActorRole::Teacher, "teacher-1", "school-1");
+    let file_id = finish_upload(
+        &service,
+        &owner,
+        request("board.drn", &hash('c'), 32, "change-cap"),
+        1,
+    )
+    .await;
+    let share = service
+        .create_share(
+            &owner,
+            ShareRequest {
+                file_id: file_id.clone(),
+                permission: Capability::Viewer,
+                ttl_seconds: Some(600),
+            },
+            "owner-token",
+        )
+        .await
+        .unwrap();
+
+    // 仅凭能力卡券签发下载链接（无 Bearer actor）；FileRef 携带 jti 与 content_hash。
+    let link = service
+        .download_url_by_capability(&share.capability_token, &file_id)
+        .await
+        .unwrap();
+    assert_eq!(link.file.file_id, file_id);
+    assert_eq!(link.file.content_hash, hash('c'));
+    assert_eq!(
+        link.file.capability_jti.as_deref(),
+        Some(share.jti.as_str())
+    );
+    assert!(link.encryption.is_none());
+
+    // 资源不匹配（拿 A 文件卡券请求 B 文件）拒绝。
+    assert!(service
+        .download_url_by_capability(&share.capability_token, "other-file")
+        .await
+        .is_err());
+
+    // 撤销后即时失效。
+    service
+        .revoke_share(&owner, &share.jti, "owner-token")
+        .await
+        .unwrap();
+    assert_eq!(
+        service
+            .download_url_by_capability(&share.capability_token, &file_id)
+            .await
+            .unwrap_err(),
+        NetError::CapabilityExpired
+    );
+}
+
+#[tokio::test]
 async fn node_tree_rename_move_delete_restore_and_conflict() {
     let (service, _, _) = fixture();
     let owner = actor(ActorRole::Teacher, "teacher-1", "school-1");

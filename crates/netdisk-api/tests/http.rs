@@ -296,6 +296,102 @@ async fn share_flow_revokes_capability_immediately() {
 }
 
 #[tokio::test]
+async fn share_download_url_requires_no_bearer_but_enforces_capability() {
+    let (app, tokens) = fixture().await;
+    let owner = token(&tokens, "teacher-1", ActorRole::Teacher);
+    let hash = "d".repeat(64);
+
+    let (_, intent) = call(
+        &app,
+        Method::POST,
+        "/api/drive/uploads",
+        Some(&owner),
+        Some(json!({
+            "name": "board.drn", "sizeBytes": 8, "mime": "application/x-drn",
+            "contentHash": hash, "deviceId": "d", "changeId": "cap-only"
+        })),
+    )
+    .await;
+    let upload_id = intent["uploadId"].as_str().unwrap().to_owned();
+    let (_, _) = call(
+        &app,
+        Method::GET,
+        &format!("/api/drive/uploads/{upload_id}/parts"),
+        Some(&owner),
+        None,
+    )
+    .await;
+    let (_, file) = call(
+        &app,
+        Method::POST,
+        &format!("/api/drive/uploads/{upload_id}/complete"),
+        Some(&owner),
+        Some(json!({ "parts": [{ "partNumber": 1, "etag": "e1" }] })),
+    )
+    .await;
+    let file_id = file["fileId"].as_str().unwrap().to_owned();
+    let (_, share) = call(
+        &app,
+        Method::POST,
+        "/api/drive/shares",
+        Some(&owner),
+        Some(json!({ "fileId": file_id, "permission": "viewer", "ttlSeconds": 600 })),
+    )
+    .await;
+    let capability = share["capabilityToken"].as_str().unwrap().to_owned();
+    let jti = share["jti"].as_str().unwrap().to_owned();
+
+    // 无 Bearer，仅凭 capability 换预签名下载链接。
+    let (status, body) = call(
+        &app,
+        Method::GET,
+        &format!("/api/drive/files/{file_id}/share-download?capability={capability}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "capability-only download 失败: {body}"
+    );
+    assert_eq!(body["file"]["fileId"], file_id);
+    assert_eq!(body["file"]["contentHash"], hash);
+    assert_eq!(body["file"]["capabilityJti"], jti);
+    assert!(body["url"].as_str().is_some());
+
+    // 缺 capability 返回 401；撤销后即时失效。
+    let (status, _) = call(
+        &app,
+        Method::GET,
+        &format!("/api/drive/files/{file_id}/share-download"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = call(
+        &app,
+        Method::POST,
+        &format!("/api/drive/shares/{jti}/revoke"),
+        Some(&owner),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = call(
+        &app,
+        Method::GET,
+        &format!("/api/drive/files/{file_id}/share-download?capability={capability}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["code"], "E_DRIVE_CAPABILITY_EXPIRED");
+}
+
+#[tokio::test]
 async fn invalid_payload_uses_stable_error_code() {
     let (app, tokens) = fixture().await;
     let auth = token(&tokens, "teacher-1", ActorRole::Teacher);

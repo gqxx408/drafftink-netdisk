@@ -223,7 +223,7 @@ where
 }
 
 fn rate_action(method: &Method, path: &str) -> &'static str {
-    if path.contains("/download-url") {
+    if path.contains("/download-url") || path.contains("/share-download") {
         "download"
     } else if path.contains("/uploads") {
         "upload"
@@ -343,6 +343,10 @@ where
         .route("/api/drive/uploads/{id}/complete", post(complete_upload))
         .route("/api/drive/uploads/{id}/cancel", post(cancel_upload))
         .route("/api/drive/files/{id}/download-url", get(download_url))
+        .route(
+            "/api/drive/files/{id}/share-download",
+            get(share_download_url),
+        )
         .route(
             "/api/drive/files/{id}/versions",
             get(list_versions).post(activate_version),
@@ -494,6 +498,36 @@ where
                 query.version,
                 reviewer.as_ref(),
             )
+            .await
+            .map_err(ApiError)?,
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ShareDownloadQuery {
+    capability: Option<String>,
+}
+
+/// 仅凭分享能力卡券签发短时下载 URL（无 Bearer）：供深链接收端直接拉取快照。
+async fn share_download_url<R, O, C>(
+    State(state): State<AppState<R, O, C>>,
+    Path(id): Path<String>,
+    Query(query): Query<ShareDownloadQuery>,
+) -> ApiResult<Json<netdisk_ports::DownloadLink>>
+where
+    R: DriveRepo + 'static,
+    O: ObjectStore,
+    C: CapabilityPort,
+{
+    let capability = query.capability.unwrap_or_default();
+    if capability.trim().is_empty() {
+        return Err(ApiError(NetError::Unauthorized));
+    }
+    Ok(Json(
+        state
+            .service
+            .download_url_by_capability(&capability, &id)
             .await
             .map_err(ApiError)?,
     ))
