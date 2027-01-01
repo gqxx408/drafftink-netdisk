@@ -187,6 +187,21 @@ pub struct EventPage {
     pub next_cursor: Option<String>,
 }
 
+/// 服务端配额快照；`usedBytes` 为真实占用，`reservedBytes` 为在途未过期上传。
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct QuotaView {
+    pub school_id: String,
+    pub owner_id: String,
+    pub role: String,
+    pub quota_bytes: u64,
+    pub used_bytes: u64,
+    pub reserved_bytes: u64,
+    pub available_bytes: u64,
+    pub file_count: u64,
+    pub pending_upload_count: u64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateUploadRequest {
@@ -348,6 +363,7 @@ pub trait Transport: Send + Sync {
     async fn revoke_share(&self, jti: &str) -> DriveResult<()>;
     async fn list_versions(&self, file_id: &str) -> DriveResult<Vec<FileVersion>>;
     async fn events(&self, since: Option<&str>, limit: i64) -> DriveResult<EventPage>;
+    async fn quota(&self) -> DriveResult<QuotaView>;
     async fn activate_version(&self, file_id: &str, version: i64) -> DriveResult<FileRef>;
     async fn fetch_bytes(&self, url: &str, headers: &[HeaderPair]) -> DriveResult<Vec<u8>>;
     /// 流式写入本地文件，字节不经过前端 IPC。

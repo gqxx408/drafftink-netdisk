@@ -554,3 +554,85 @@ async fn l3_plus_uses_independent_keys_dual_review_and_blocks_share() {
         assert!(!json.contains(&grant.dek_b64));
     }
 }
+
+#[tokio::test]
+async fn quota_view_reports_real_usage_and_reserves_in_flight_uploads() {
+    let (service, _, _) = fixture();
+    let student = actor(ActorRole::Student, "student-1", "school-1");
+    let other = actor(ActorRole::Student, "student-2", "school-1");
+    let quota = 2 * 1024 * 1024 * 1024;
+    let reserved_size = 100 * 1024 * 1024;
+
+    let initial = service.quota(&student).await.unwrap();
+    assert_eq!(initial.quota_bytes, quota);
+    assert_eq!(initial.used_bytes, 0);
+    assert_eq!(initial.reserved_bytes, 0);
+    assert_eq!(initial.available_bytes, quota);
+    assert_eq!(initial.file_count, 0);
+    assert_eq!(initial.pending_upload_count, 0);
+
+    finish_upload(
+        &service,
+        &student,
+        request("done.pdf", &hash('a'), 10, "change-done"),
+        1,
+    )
+    .await;
+    let after_done = service.quota(&student).await.unwrap();
+    assert_eq!(after_done.used_bytes, 10);
+    assert_eq!(after_done.reserved_bytes, 0);
+    assert_eq!(after_done.available_bytes, quota - 10);
+    assert_eq!(after_done.file_count, 1);
+
+    // 发起未完成上传：在途字节必须计入预留，后续上传不能同时通过预检。
+    let in_flight = service
+        .create_upload(
+            &student,
+            request("pending.bin", &hash('b'), reserved_size, "change-pending"),
+        )
+        .await
+        .unwrap();
+    let with_reservation = service.quota(&student).await.unwrap();
+    assert_eq!(with_reservation.used_bytes, 10);
+    assert_eq!(with_reservation.reserved_bytes, reserved_size);
+    assert_eq!(with_reservation.available_bytes, quota - 10 - reserved_size);
+    assert_eq!(with_reservation.pending_upload_count, 1);
+
+    let blocked = service
+        .create_upload(
+            &student,
+            request("too-big.bin", &hash('c'), quota, "change-blocked"),
+        )
+        .await;
+    assert_eq!(blocked.unwrap_err(), NetError::QuotaExceeded);
+
+    // 取消后预留立即释放，只有真实占用保留。
+    service
+        .cancel_upload(&student, &in_flight.upload_id)
+        .await
+        .unwrap();
+    let after_cancel = service.quota(&student).await.unwrap();
+    assert_eq!(after_cancel.reserved_bytes, 0);
+    assert_eq!(after_cancel.pending_upload_count, 0);
+    assert_eq!(after_cancel.available_bytes, quota - 10);
+
+    // 秒传复用已有对象，不产生新的字节占用，也不应被自身配额挡住。
+    let instant = service
+        .create_upload(
+            &student,
+            request("copy.pdf", &hash('a'), 10, "change-instant"),
+        )
+        .await
+        .unwrap();
+    assert!(instant.instant_file.is_some());
+    let after_instant = service.quota(&student).await.unwrap();
+    assert_eq!(after_instant.used_bytes, 10);
+    assert_eq!(after_instant.reserved_bytes, 0);
+    assert_eq!(after_instant.available_bytes, quota - 10);
+
+    // 配额只反映当前主体，跨主体与跨校都不串数据。
+    let another = service.quota(&other).await.unwrap();
+    assert_eq!(another.used_bytes, 0);
+    assert_eq!(another.owner_id, "student-2");
+    assert_eq!(another.school_id, "school-1");
+}

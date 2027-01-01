@@ -6,6 +6,7 @@ import type {
   NodeView,
   PendingOp,
   ProgressEvent,
+  QuotaView,
   ShareView,
   UploadTask,
 } from "./types";
@@ -69,6 +70,9 @@ export const api = {
   },
   events(since: string | null, limit: number): Promise<EventPage> {
     return invoke("events", { since, limit });
+  },
+  quota(): Promise<QuotaView> {
+    return invoke("quota");
   },
   queueRename(nodeId: string, name: string): Promise<void> {
     return invoke("queue_rename", { nodeId, name });

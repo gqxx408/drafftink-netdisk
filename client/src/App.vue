@@ -3,6 +3,7 @@ import { computed, onBeforeUnmount, onMounted, provide, ref, type Component } fr
 import { useDriveStore, type PageKey } from "./stores/drive";
 import { ICONS } from "./icons";
 import { openContextMenuKey } from "./injection";
+import { formatSize } from "./utils";
 import type { NodeView } from "./types";
 import AppIcon from "./components/AppIcon.vue";
 import FileExplorer from "./components/FileExplorer.vue";
@@ -72,6 +73,22 @@ const queuePercent = computed(() => {
     return sum + (event?.uploadedBytes ?? 0);
   }, 0);
   return total > 0 ? Math.min(100, Math.round((done / total) * 100)) : 0;
+});
+
+const quotaPercent = computed(() => {
+  const q = store.quota;
+  if (!q || q.quotaBytes <= 0) return 0;
+  return Math.min(100, Math.round(((q.usedBytes + q.reservedBytes) / q.quotaBytes) * 100));
+});
+const quotaHead = computed(() => {
+  const q = store.quota;
+  return q ? `${formatSize(q.usedBytes + q.reservedBytes)} / ${formatSize(q.quotaBytes)}` : "—";
+});
+const quotaFoot = computed(() => {
+  const q = store.quota;
+  if (!q) return "连接后显示真实配额 · 校内服务器";
+  const base = `可用 ${formatSize(q.availableBytes)} · ${q.fileCount} 个文件`;
+  return q.reservedBytes > 0 ? `在途 ${formatSize(q.reservedBytes)} · ${base}` : base;
 });
 
 function openContextMenu(x: number, y: number, node: NodeView): void {
@@ -189,9 +206,9 @@ onBeforeUnmount(() => {
       </button>
       <div class="sidebar-spacer"></div>
       <div class="quota">
-        <div class="quota-head"><span>存储用量</span><span>—</span></div>
-        <div class="quota-bar"><i style="width: 0"></i></div>
-        <div class="quota-foot">配额 API 未接入 · 校内服务器</div>
+        <div class="quota-head"><span>存储用量</span><span>{{ quotaHead }}</span></div>
+        <div class="quota-bar"><i :style="{ width: `${quotaPercent}%` }"></i></div>
+        <div class="quota-foot">{{ quotaFoot }}</div>
       </div>
       <div class="edge-note">camera · drn 走本地深链交接，不链接中心契约</div>
     </aside>

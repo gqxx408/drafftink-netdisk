@@ -15,11 +15,11 @@ use netdisk_domain::{
 };
 use netdisk_ports::{
     error::{NetError, NetResult},
-    AuditEntry, CapabilityPort, CreateUploadRequest, DownloadLink, DriveRepo, EncryptionPort,
-    EncryptionRecord, EncryptionStored, EventPage, FileRecord, FileVersionRecord, FileVersionView,
-    IdempotencyKey, IdempotencyStore, NodeAction, NodeKind, NodeMutation, NodeRecord, NodeView,
-    ObjectStore, PartEtag, PartRecord, PresignedPart, ShareRecord, ShareRequest, ShareView,
-    UploadIntent, UploadRecord, UploadStatus,
+    quota_bytes, AuditEntry, CapabilityPort, CreateUploadRequest, DownloadLink, DriveRepo,
+    EncryptionPort, EncryptionRecord, EncryptionStored, EventPage, FileRecord, FileVersionRecord,
+    FileVersionView, IdempotencyKey, IdempotencyStore, NodeAction, NodeKind, NodeMutation,
+    NodeRecord, NodeView, ObjectStore, PartEtag, PartRecord, PresignedPart, QuotaView, ShareRecord,
+    ShareRequest, ShareView, UploadIntent, UploadRecord, UploadStatus,
 };
 use uuid::Uuid;
 
@@ -184,6 +184,29 @@ where
         }
     }
 
+    // ---------- 配额 ----------
+
+    /// 当前主体的真实配额快照。只读取本学校、本主体的占用与在途预留。
+    pub async fn quota(&self, actor: &Actor) -> NetResult<QuotaView> {
+        assert_school_scope(actor, &actor.scope.school_id)?;
+        let usage = self
+            .repo
+            .quota_usage(&actor.scope.school_id, &actor.id, Utc::now())
+            .await?;
+        let total = quota_bytes(actor.role);
+        Ok(QuotaView {
+            school_id: actor.scope.school_id.clone(),
+            owner_id: actor.id.clone(),
+            role: actor.role,
+            quota_bytes: total,
+            used_bytes: usage.used_bytes,
+            reserved_bytes: usage.reserved_bytes,
+            available_bytes: total.saturating_sub(usage.committed_bytes()),
+            file_count: usage.file_count,
+            pending_upload_count: usage.pending_upload_count,
+        })
+    }
+
     // ---------- 上传 ----------
 
     /// 申请上传意图。内容哈希已存在时秒传；`device_id + change_id` 重放返回同一意图。
@@ -233,25 +256,32 @@ where
             return Ok(intent);
         }
 
-        let used = self
-            .repo
-            .usage_bytes(&actor.scope.school_id, &actor.id)
-            .await?;
-        ensure_quota(actor.role, used, req.size_bytes)?;
-
         let key = object_key(&actor.scope.school_id, &actor.id, &req.content_hash)?;
         let (part_size, part_count, _) = part_plan(req.size_bytes);
 
         // 秒传只在敏感级完全一致时成立：不能把明文对象当成 L3+ 复用，也不能把密文给 L1。
-        if let Some(existing) = self
+        let instant = self
             .repo
             .find_file_by_hash(&actor.scope.school_id, &req.content_hash)
             .await?
-            .filter(|f| f.sensitivity == req.sensitivity)
-        {
+            .filter(|f| f.sensitivity == req.sensitivity);
+        if let Some(ref existing) = instant {
             if existing.size_bytes != req.size_bytes {
                 return Err(NetError::ContentHashMismatch);
             }
+        }
+        // 已占用 + 在途未过期预留是同一口径；秒传复用已有对象不新增字节。
+        let usage = self
+            .repo
+            .quota_usage(&actor.scope.school_id, &actor.id, Utc::now())
+            .await?;
+        ensure_quota(
+            actor.role,
+            usage.committed_bytes(),
+            if instant.is_some() { 0 } else { req.size_bytes },
+        )?;
+
+        if let Some(existing) = instant {
             let now = Utc::now();
             if let Some(base_id) = req.version_of.as_deref() {
                 // 秒传也要形成版本链：不重复存对象，只新增版本记录并切换节点。

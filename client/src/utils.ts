@@ -2,7 +2,11 @@ export function formatSize(bytes: number | undefined | null): string {
   if (bytes === undefined || bytes === null) return "—";
   if (bytes < 1024) return `${bytes} B`;
   if (bytes < 1024 * 1024) return `${Math.round(bytes / 1024)} KB`;
-  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  const mb = bytes / (1024 * 1024);
+  if (mb < 1024) return `${mb.toFixed(1)} MB`;
+  const gb = mb / 1024;
+  if (gb < 1024) return `${gb.toFixed(gb < 10 ? 2 : 1)} GB`;
+  return `${(gb / 1024).toFixed(2)} TB`;
 }
 
 export function formatTime(raw: string | undefined | null): string {

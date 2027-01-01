@@ -10,7 +10,8 @@ use drafftink_contracts::FileRef;
 use drive_core::DriveClient;
 use drive_ports::{
     DriveError, DriveResult, EventPage, FileVersion, NodeMutation, NodeView, PathPolicy, PendingOp,
-    PendingOpKind, ProgressEvent, ProgressSink, Sensitivity, ShareView, TokenProvider, UploadTask,
+    PendingOpKind, ProgressEvent, ProgressSink, QuotaView, Sensitivity, ShareView, TokenProvider,
+    UploadTask,
 };
 use drive_storage_sqlite::SqliteRepo;
 use drive_transport::HttpTransport;
@@ -444,6 +445,11 @@ async fn events(
 }
 
 #[tauri::command]
+async fn quota(state: State<'_, AppState>) -> Result<QuotaView, CommandError> {
+    Ok(runtime(&state)?.quota().await?)
+}
+
+#[tauri::command]
 async fn queue_rename(
     state: State<'_, AppState>,
     node_id: String,
@@ -531,6 +537,7 @@ pub fn run() {
             list_versions,
             activate_version,
             events,
+            quota,
             queue_rename,
             queue_delete,
             queue_restore,

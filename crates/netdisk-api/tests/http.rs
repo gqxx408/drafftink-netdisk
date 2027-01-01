@@ -746,3 +746,73 @@ async fn l3_download_requires_signed_reviewer_and_share_is_forbidden() {
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
+
+#[tokio::test]
+async fn quota_route_requires_auth_and_reports_real_usage() {
+    let (app, tokens) = fixture().await;
+    let auth = token(&tokens, "teacher-1", ActorRole::Teacher);
+    let other = token(&tokens, "teacher-2", ActorRole::Teacher);
+    let teacher_quota: u64 = 10 * 1024 * 1024 * 1024;
+
+    let (status, body) = call(&app, Method::GET, "/api/drive/quota", None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["code"], "E_DRIVE_UNAUTHORIZED");
+
+    let (status, quota) = call(&app, Method::GET, "/api/drive/quota", Some(&auth), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(quota["role"], "teacher");
+    assert_eq!(quota["ownerId"], "teacher-1");
+    assert_eq!(quota["quotaBytes"], teacher_quota);
+    assert_eq!(quota["usedBytes"], 0);
+    assert_eq!(quota["reservedBytes"], 0);
+    assert_eq!(quota["availableBytes"], teacher_quota);
+    assert_eq!(quota["fileCount"], 0);
+
+    let hash = "b".repeat(64);
+    let (status, intent) = call(
+        &app,
+        Method::POST,
+        "/api/drive/uploads",
+        Some(&auth),
+        Some(json!({
+            "name": "quota.pdf", "sizeBytes": 16, "mime": "application/pdf",
+            "contentHash": hash, "deviceId": "device-1", "changeId": "change-quota"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let upload_id = intent["uploadId"].as_str().unwrap();
+
+    let (status, quota) = call(&app, Method::GET, "/api/drive/quota", Some(&auth), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(quota["usedBytes"], 0);
+    assert_eq!(quota["reservedBytes"], 16);
+    assert_eq!(quota["availableBytes"], teacher_quota - 16);
+    assert_eq!(quota["pendingUploadCount"], 1);
+
+    let (status, _) = call(
+        &app,
+        Method::POST,
+        &format!("/api/drive/uploads/{upload_id}/complete"),
+        Some(&auth),
+        Some(json!({ "parts": [{ "partNumber": 1, "etag": "etag-1" }] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, quota) = call(&app, Method::GET, "/api/drive/quota", Some(&auth), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(quota["usedBytes"], 16);
+    assert_eq!(quota["reservedBytes"], 0);
+    assert_eq!(quota["availableBytes"], teacher_quota - 16);
+    assert_eq!(quota["fileCount"], 1);
+    assert_eq!(quota["pendingUploadCount"], 0);
+
+    // 另一主体看不到该占用。
+    let (status, other_quota) =
+        call(&app, Method::GET, "/api/drive/quota", Some(&other), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(other_quota["usedBytes"], 0);
+    assert_eq!(other_quota["reservedBytes"], 0);
+    assert_eq!(other_quota["availableBytes"], teacher_quota);
+}

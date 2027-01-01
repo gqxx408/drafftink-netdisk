@@ -11,7 +11,7 @@ use netdisk_ports::{
     error::{NetError, NetResult},
     AuditEntry, CapabilityPort, DriveRepo, EncryptionRecord, FileRecord, FileVersionRecord,
     HeaderPair, NodeRecord, ObjectHead, ObjectStore, PartEtag, PartRecord, PresignedPart,
-    RateDecision, RateLimitKey, RateLimiter, ShareRecord, UploadRecord,
+    QuotaUsage, RateDecision, RateLimitKey, RateLimiter, ShareRecord, UploadRecord, UploadStatus,
 };
 use uuid::Uuid;
 
@@ -199,6 +199,36 @@ impl DriveRepo for MemoryRepo {
             .filter(|f| f.school_id == school_id && f.owner_id == owner_id)
             .map(|f| f.size_bytes)
             .sum())
+    }
+
+    async fn quota_usage(
+        &self,
+        school_id: &str,
+        owner_id: &str,
+        now: DateTime<Utc>,
+    ) -> NetResult<QuotaUsage> {
+        let state = self.state.lock().expect("mutex poisoned");
+        let files: Vec<&FileRecord> = state
+            .files
+            .values()
+            .filter(|f| f.school_id == school_id && f.owner_id == owner_id)
+            .collect();
+        let pending: Vec<&UploadRecord> = state
+            .uploads
+            .values()
+            .filter(|u| {
+                u.school_id == school_id
+                    && u.owner_id == owner_id
+                    && matches!(u.status, UploadStatus::Pending | UploadStatus::Uploading)
+                    && u.expires_at > now
+            })
+            .collect();
+        Ok(QuotaUsage {
+            used_bytes: files.iter().map(|f| f.size_bytes).sum(),
+            file_count: files.len() as u64,
+            reserved_bytes: pending.iter().map(|u| u.size_bytes).sum(),
+            pending_upload_count: pending.len() as u64,
+        })
     }
 
     async fn get_node(&self, school_id: &str, node_id: &str) -> NetResult<Option<NodeRecord>> {

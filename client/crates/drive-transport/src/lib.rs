@@ -7,8 +7,8 @@ use async_trait::async_trait;
 use drafftink_contracts::FileRef;
 use drive_ports::{
     CreateUploadRequest, DownloadLink, DriveError, DriveResult, EventPage, FileVersion, HeaderPair,
-    NodeMutation, NodeView, PartEtag, PresignedPart, ShareView, TokenProvider, Transport,
-    UploadIntent,
+    NodeMutation, NodeView, PartEtag, PresignedPart, QuotaView, ShareView, TokenProvider,
+    Transport, UploadIntent,
 };
 use reqwest::{header::AUTHORIZATION, Client, Method, Response, StatusCode};
 use serde::de::DeserializeOwned;
@@ -286,6 +286,11 @@ impl Transport for HttpTransport {
             pairs.append_pair("limit", &limit.to_string());
         }
         self.json(Method::GET, url, None, None).await
+    }
+
+    async fn quota(&self) -> DriveResult<QuotaView> {
+        self.json(Method::GET, self.endpoint("api/drive/quota")?, None, None)
+            .await
     }
 
     async fn activate_version(&self, file_id: &str, version: i64) -> DriveResult<FileRef> {

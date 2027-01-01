@@ -7,7 +7,7 @@ use drafftink_contracts::{Actor, EventEnvelope, EventPayload};
 use netdisk_ports::{
     error::{NetError, NetResult},
     AuditEntry, DriveRepo, EncryptionRecord, FileRecord, FileVersionRecord, NodeKind, NodeRecord,
-    PartRecord, Sensitivity, ShareRecord, UploadRecord, UploadStatus,
+    PartRecord, QuotaUsage, Sensitivity, ShareRecord, UploadRecord, UploadStatus,
 };
 use sqlx::{postgres::PgPoolOptions, PgPool, Row};
 
@@ -420,6 +420,48 @@ impl DriveRepo for PgRepo {
         Ok(row
             .try_get::<i64, _>("total")
             .map_err(|_| NetError::Storage)? as u64)
+    }
+
+    async fn quota_usage(
+        &self,
+        school_id: &str,
+        owner_id: &str,
+        now: DateTime<Utc>,
+    ) -> NetResult<QuotaUsage> {
+        // 实际字节按 drive_file.owner_id 归属（含历史版本对象），秒传复用不重复计字节。
+        let files = sqlx::query(
+            "SELECT COALESCE(SUM(size_bytes),0)::BIGINT AS total, COUNT(*)::BIGINT AS cnt
+             FROM drive_file WHERE school_id=$1 AND owner_id=$2",
+        )
+        .bind(school_id)
+        .bind(owner_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|_| NetError::Storage)?;
+        // 在途未过期上传计入预留，防止并发请求各自通过预检后突破配额。
+        let pending = sqlx::query(
+            "SELECT COALESCE(SUM(size_bytes),0)::BIGINT AS total, COUNT(*)::BIGINT AS cnt
+             FROM drive_upload
+             WHERE school_id=$1 AND owner_id=$2
+               AND status IN ('pending','uploading') AND expires_at > $3",
+        )
+        .bind(school_id)
+        .bind(owner_id)
+        .bind(now)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|_| NetError::Storage)?;
+        let to_u64 = |row: &sqlx::postgres::PgRow, column: &str| -> NetResult<u64> {
+            row.try_get::<i64, _>(column)
+                .map(|v| v.max(0) as u64)
+                .map_err(|_| NetError::Storage)
+        };
+        Ok(QuotaUsage {
+            used_bytes: to_u64(&files, "total")?,
+            file_count: to_u64(&files, "cnt")?,
+            reserved_bytes: to_u64(&pending, "total")?,
+            pending_upload_count: to_u64(&pending, "cnt")?,
+        })
     }
 
     async fn get_node(&self, school_id: &str, node_id: &str) -> NetResult<Option<NodeRecord>> {

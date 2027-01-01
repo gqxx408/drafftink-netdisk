@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     dto::{
         AuditEntry, EncryptionRecord, FileRecord, FileVersionRecord, NodeRecord, ObjectHead,
-        PartEtag, PartRecord, PresignedPart, ShareRecord, UploadRecord,
+        PartEtag, PartRecord, PresignedPart, QuotaUsage, ShareRecord, UploadRecord,
     },
     error::NetResult,
 };
@@ -33,6 +33,13 @@ pub trait DriveRepo: Send + Sync {
     async fn bump_ref_count(&self, school_id: &str, file_id: &str) -> NetResult<()>;
     async fn decrement_ref_count(&self, school_id: &str, file_id: &str) -> NetResult<()>;
     async fn usage_bytes(&self, school_id: &str, owner_id: &str) -> NetResult<u64>;
+    /// 返回指定主体在给定时刻的真实占用与在途预留，供配额查询与上传预检共用同一口径。
+    async fn quota_usage(
+        &self,
+        school_id: &str,
+        owner_id: &str,
+        now: DateTime<Utc>,
+    ) -> NetResult<QuotaUsage>;
 
     async fn insert_version(&self, version: &FileVersionRecord) -> NetResult<()>;
     async fn get_version_by_file(

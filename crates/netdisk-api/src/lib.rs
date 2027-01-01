@@ -356,7 +356,8 @@ where
         .route("/api/drive/nodes/{id}/restore", post(restore_node))
         .route("/api/drive/shares", post(create_share))
         .route("/api/drive/shares/{jti}/revoke", post(revoke_share))
-        .route("/api/drive/events", get(events));
+        .route("/api/drive/events", get(events))
+        .route("/api/drive/quota", get(quota));
     if include_health {
         r = r.route("/health", get(health));
     }
@@ -764,6 +765,19 @@ where
             .await
             .map_err(ApiError)?,
     ))
+}
+
+async fn quota<R, O, C>(
+    State(state): State<AppState<R, O, C>>,
+    headers: HeaderMap,
+) -> ApiResult<Json<netdisk_ports::QuotaView>>
+where
+    R: DriveRepo + 'static,
+    O: ObjectStore,
+    C: CapabilityPort,
+{
+    let actor = current_actor(&state, &headers).await?;
+    Ok(Json(state.service.quota(&actor).await.map_err(ApiError)?))
 }
 
 /// 按配置组装网盘模块 Router，供独立二进制与四合一网关共用。

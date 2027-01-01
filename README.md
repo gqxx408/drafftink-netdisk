@@ -15,7 +15,7 @@
 | M0 contracts + id | 已完成（前置工作区） | `FileRef`/`file.*` 事件、`AccessClaims` 校验 helper、`drafftink-id` 验签与卡券撤销表 |
 | M1 单文件直传 + PG 元数据 | 已完成 | 上传意图/秒传、分片预签名、完成/取消、下载 URL、文件树、审计与事件、分享卡券 |
 | M2 分片断点续传 / 版本 / 回收站 | 已完成 | Redis 幂等快路径 + PG 持久层回退；应用级版本链（列表/激活/按版本下载）；客户端 SQLite 持久化 upload_id/ETag，支持重连续传 |
-| M3 权限 / 配额 / 审计 | **已完成**：Redis 双维度限流；L3+ AES-256-GCM 封装加密、独立密钥环与轮换、禁止分享、双人复核下载与审计；RBAC+ABAC、配额预检已具备。搜索索引本产品未建立，事件正文只含 ID/哈希 |
+| M3 权限 / 配额 / 审计 | **已完成**：Redis 双维度限流；L3+ AES-256-GCM 封装加密、独立密钥环与轮换、禁止分享、双人复核下载与审计；RBAC+ABAC、配额预检、真实占用查询与在途预留已具备。搜索索引本产品未建立，事件正文只含 ID/哈希 |
 | M4 五产品互联 | 进行中：contracts 的 `FileRef` / `WhiteboardCardPayload` 与 `drafftink-drive-link` 轻量客户端已就绪，camera（展台拍照）与 drn（`.drn` 快照 + IM 白板快照卡）接入网盘上传/分享 |
 | M5 部署 / 监控 / 压测 | 待实现：Silo pin release、备份恢复演练、指标告警 |
 
@@ -143,12 +143,13 @@ MSYS_NO_PATHCONV=1 podman run -d --name netdisk-api \\
 | POST | `/api/drive/shares` | 签发能力卡券并发布 `file.shared` |
 | POST | `/api/drive/shares/{jti}/revoke` | 即时撤销，共用身份服务撤销表 |
 | GET | `/api/drive/events` | 订阅本人可见事件，支持 `since`/`limit` |
+| GET | `/api/drive/quota` | 返回本主体的真实配额快照：`quotaBytes`/`usedBytes`/`reservedBytes`/`availableBytes`/`fileCount`/`pendingUploadCount` |
 
 ## 关键取舍与已知边界
 
 1. **内容哈希复核**：multipart ETag 不作为秒传依据。上传 PUT 时把客户端计算的 SHA-256 写进 `x-amz-meta-content-sha256`，完成时 HEAD 校验大小与元数据哈希；若 Silo 目标 release 不支持该元数据，需要改为服务端按 Key 下载后计算哈希的兜底路径。
 2. **幂等**：`device_id + actor_id + change_id` 先读 Redis 快路径、再读 PG 持久层，命中回填 Redis；写入先落 PG 再更新 Redis，Redis 故障自动降级且不影响主流程。重放返回同一 `UploadIntent`。限流仍属 M3。
-3. **配额**：按角色静态预算预检，上传申请时以已完成文件总大小估算；真正的预留/结算与班级/学校三级配额留待 M3。
+3. **配额**：按角色静态预算（`quota_bytes`），上传预检与 `GET /api/drive/quota` 共用同一口径——`usedBytes` 为 `drive_file.owner_id` 归属的全部文件行（含历史版本对象，秒传复用不重复计字节），`reservedBytes` 为 `pending`/`uploading` 且未过期的在途上传，`availableBytes = quotaBytes - usedBytes - reservedBytes`（饱和减法）。未完成/取消/过期的上传不占预留，秒传免增字节。真正的班级/学校三级配额与超额结算仍待实现。
 4. **版本**：应用级 `drive_file_version` 表是唯一版本口径，`FileRef.version_id` 为 `vN`；`chain_id` 稳定，节点可切到任意历史版本。上传带 `versionOf` 即续写版本链（秒传也形成版本，不重复存字节）。Silo 的 `x-amz-version-id` 仅作可选元数据 `s3VersionId` 记录，**绝不依赖** Silo 的版本/对象锁能力。
 5. **Silo 合规**：只走 S3 HTTP API，不改源码、不随产品分发二进制；`ObjectStore` trait 保留可替换性。
 6. **身份**：已跟随 `drafftink-id` 切到 RS256/JWKS，与 id 共享密钥环目录并校验 `aud=drive`。上游 LDAP/OIDC/企微的**端口与映射层已就位**（`netdisk-ports/src/identity.rs`）：`UpstreamProvider` trait + `UpstreamIdentity` DTO + `IdentityMappingConfig` 默认拒绝映射（组规则优先于邮箱域，本地 actor id 加 provider 前缀，不信任上游 school_hint），5 个映射测试覆盖拒绝/优先级/撞号。真实 LDAP/OIDC/企微 provider 实现与 token 兑换端点未接（需外部服务配置），当前本地 JWT 仍只由 `drafftink-id` 签发。
@@ -167,7 +168,7 @@ npm run tauri:build      # release 编译 + 打包（会先跑 npm run build）
 
 客户端通过 `client/.cargo/config.toml` 把 `target-dir` 指向仓库根的 `target/`，与服务端共用编译缓存；Rust 侧仍保留独立 `Cargo.lock`。
 
-设置页的「原生选择文件」会打开系统文件对话框，Rust 层把所选文件复制到应用数据目录下的 `uploads/`（同名自动加序号，不覆盖），随后仍从该目录列表选择相对路径上传；下载可用「另存为」打开系统保存对话框，但路径被限制在 `downloads/` 白名单内。断点续传状态、分片 ETag、节点缓存与离线操作队列存在 `drive.sqlite3`（rusqlite bundled + WAL）。
+设置页的「原生选择文件」会打开系统文件对话框，Rust 层把所选文件复制到应用数据目录下的 `uploads/`（同名自动加序号，不覆盖），随后仍从该目录列表选择相对路径上传；下载可用「另存为」打开系统保存对话框，但路径被限制在 `downloads/` 白名单内。断点续传状态、分片 ETag、节点缓存与离线操作队列存在 `drive.sqlite3`（rusqlite bundled + WAL）。侧栏「存储用量」通过 `GET /api/drive/quota` 展示真实占用、在途预留与可用空间，并在连接、上传、续传与取消后自动刷新。
 
 ### Android A 阶段
 
@@ -187,14 +188,14 @@ Android A 阶段不含前台服务、分享卡券 UI、版本面板与 ODF 原�
 # 服务端
 cargo fmt --all
 cargo clippy --workspace --all-targets --release -- -D warnings
-cargo test --workspace --release          # 36 passed，2 ignored（需真实 Redis）
+cargo test --workspace --release          # 全部通过，2 ignored（需真实 Redis）
 cargo build --workspace --release
 
 # 客户端（独立 workspace）
 cd client
 cargo fmt --all
 cargo clippy --workspace --all-targets --release -- -D warnings
-cargo test --workspace --release          # 14 passed
+cargo test --workspace --release          # 全部通过
 cargo build --workspace --release
 npm ci && npm run build                   # vue-tsc --noEmit + vite build
 ```

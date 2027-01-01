@@ -382,3 +382,39 @@ pub fn quota_bytes(role: ActorRole) -> u64 {
         _ => 0,
     }
 }
+
+/// 仓储层的真实占用快照。
+///
+/// - `used_bytes`：按 `drive_file.owner_id` 归属的所有文件行（含历史版本对象）字节和；
+///   秒传复用已有对象，不为新引用重复计字节。
+/// - `reserved_bytes`：`pending` / `uploading` 且尚未过期的在途上传字节和，
+///   防止并发上传同时通过预检而突破配额。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QuotaUsage {
+    pub used_bytes: u64,
+    pub reserved_bytes: u64,
+    pub file_count: u64,
+    pub pending_upload_count: u64,
+}
+
+impl QuotaUsage {
+    /// 已占用与在途预留之和，使用饱和加法避免整数溢出绕过配额。
+    pub fn committed_bytes(&self) -> u64 {
+        self.used_bytes.saturating_add(self.reserved_bytes)
+    }
+}
+
+/// `GET /api/drive/quota` 的响应；只暴露本主体的配额快照，不暴露他人数据。
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct QuotaView {
+    pub school_id: String,
+    pub owner_id: String,
+    pub role: ActorRole,
+    pub quota_bytes: u64,
+    pub used_bytes: u64,
+    pub reserved_bytes: u64,
+    pub available_bytes: u64,
+    pub file_count: u64,
+    pub pending_upload_count: u64,
+}

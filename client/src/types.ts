@@ -92,6 +92,18 @@ export interface EventPage {
   nextCursor: string | null;
 }
 
+export interface QuotaView {
+  schoolId: string;
+  ownerId: string;
+  role: string;
+  quotaBytes: number;
+  usedBytes: number;
+  reservedBytes: number;
+  availableBytes: number;
+  fileCount: number;
+  pendingUploadCount: number;
+}
+
 export interface PendingOp {
   id: string;
   kind: string;

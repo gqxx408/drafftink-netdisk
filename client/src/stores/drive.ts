@@ -7,6 +7,7 @@ import type {
   NodeView,
   PendingOp,
   ProgressEvent,
+  QuotaView,
   ShareView,
   UploadTask,
 } from "../types";
@@ -31,6 +32,7 @@ export const useDriveStore = defineStore("drive", () => {
   const versions = ref<FileVersion[]>([]);
   const pending = ref<PendingOp[]>([]);
   const events = ref<EventPage>({ events: [], nextCursor: null });
+  const quota = ref<QuotaView | null>(null);
   const shares = ref<ShareView[]>([]);
   const lastError = ref("");
   const search = ref("");
@@ -95,7 +97,14 @@ export const useDriveStore = defineStore("drive", () => {
       configured.value = true;
       lastError.value = "";
       settingsOpen.value = false;
-      await Promise.all([refresh(), refreshUploads(), refreshLocalFiles(), loadEvents(), loadPending()]);
+      await Promise.all([
+        refresh(),
+        refreshUploads(),
+        refreshLocalFiles(),
+        loadEvents(),
+        loadPending(),
+        refreshQuota(),
+      ]);
       pushToast("已连接校内服务", "token 只保存在 Rust 层", "ok");
       return true;
     } catch (err) {
@@ -136,6 +145,14 @@ export const useDriveStore = defineStore("drive", () => {
     }
   }
 
+  async function refreshQuota(): Promise<void> {
+    try {
+      quota.value = await api.quota();
+    } catch (err) {
+      notifyError(err);
+    }
+  }
+
   async function pickUploadFiles(): Promise<string[]> {
     try {
       const names = await api.pickUploadFiles();
@@ -166,8 +183,9 @@ export const useDriveStore = defineStore("drive", () => {
   ): Promise<void> {
     try {
       await api.upload(relativePath, parentId, sensitivity, versionOf);
-      await Promise.all([refresh(), refreshUploads()]);
+      await Promise.all([refresh(), refreshUploads(), refreshQuota()]);
     } catch (err) {
+      await refreshQuota();
       notifyError(err);
     }
   }
@@ -175,8 +193,9 @@ export const useDriveStore = defineStore("drive", () => {
   async function resume(localId: string): Promise<void> {
     try {
       await api.resumeUpload(localId);
-      await Promise.all([refresh(), refreshUploads()]);
+      await Promise.all([refresh(), refreshUploads(), refreshQuota()]);
     } catch (err) {
+      await refreshQuota();
       notifyError(err);
     }
   }
@@ -184,7 +203,7 @@ export const useDriveStore = defineStore("drive", () => {
   async function cancel(localId: string): Promise<void> {
     try {
       await api.cancelUpload(localId);
-      await refreshUploads();
+      await Promise.all([refreshUploads(), refreshQuota()]);
       pushToast("上传已取消", "服务端未完成状态已清理", "warn");
     } catch (err) {
       notifyError(err);
@@ -368,6 +387,7 @@ export const useDriveStore = defineStore("drive", () => {
     versions,
     pending,
     events,
+    quota,
     shares,
     lastError,
     search,
@@ -390,6 +410,7 @@ export const useDriveStore = defineStore("drive", () => {
     refreshCached,
     refreshUploads,
     refreshLocalFiles,
+    refreshQuota,
     pickUploadFiles,
     pickAndUpload,
     downloadWithDialog,

@@ -21,8 +21,8 @@ use drive_domain::{conflict_copy_name, is_retriable, part_plan, DEFAULT_PART_SIZ
 use drive_ports::{
     ContentCipher, CreateUploadRequest, DownloadLink, DriveError, DriveResult, EncryptionGrant,
     EventPage, FileVersion, LocalRepo, NodeMutation, NodeView, PathPolicy, PendingOp,
-    PendingOpKind, ProgressEvent, ProgressSink, Sensitivity, ShareView, Transport, UploadStatus,
-    UploadTask,
+    PendingOpKind, ProgressEvent, ProgressSink, QuotaView, Sensitivity, ShareView, Transport,
+    UploadStatus, UploadTask,
 };
 use futures::stream::{self, StreamExt};
 use sha2::{Digest, Sha256};
@@ -507,6 +507,10 @@ where
         self.transport.events(since, limit).await
     }
 
+    pub async fn quota(&self) -> DriveResult<QuotaView> {
+        self.transport.quota().await
+    }
+
     pub async fn pending_ops(&self) -> DriveResult<Vec<PendingOp>> {
         self.repo.list_ops().await
     }
@@ -795,6 +799,9 @@ mod tests {
                 events: vec![],
                 next_cursor: None,
             })
+        }
+        async fn quota(&self) -> DriveResult<drive_ports::QuotaView> {
+            Err(DriveError::invalid("not used"))
         }
         async fn activate_version(&self, _f: &str, _v: i64) -> DriveResult<FileRef> {
             Err(DriveError::invalid("not used"))
