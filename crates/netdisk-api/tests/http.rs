@@ -816,3 +816,93 @@ async fn quota_route_requires_auth_and_reports_real_usage() {
     assert_eq!(other_quota["reservedBytes"], 0);
     assert_eq!(other_quota["availableBytes"], teacher_quota);
 }
+
+#[tokio::test]
+async fn purge_route_requires_auth_and_frees_quota() {
+    let (app, tokens) = fixture().await;
+    let auth = token(&tokens, "teacher-1", ActorRole::Teacher);
+    let other = token(&tokens, "teacher-2", ActorRole::Teacher);
+    let hash = "c".repeat(64);
+
+    let (status, _) = call(
+        &app,
+        Method::POST,
+        "/api/drive/nodes/missing/purge",
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, intent) = call(
+        &app,
+        Method::POST,
+        "/api/drive/uploads",
+        Some(&auth),
+        Some(json!({
+            "name": "purge.pdf", "sizeBytes": 16, "mime": "application/pdf",
+            "contentHash": hash, "deviceId": "device-1", "changeId": "change-purge"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let upload_id = intent["uploadId"].as_str().unwrap();
+    let (status, _) = call(
+        &app,
+        Method::POST,
+        &format!("/api/drive/uploads/{upload_id}/complete"),
+        Some(&auth),
+        Some(json!({ "parts": [{ "partNumber": 1, "etag": "etag-1" }] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, nodes) = call(&app, Method::GET, "/api/drive/nodes", Some(&auth), None).await;
+    assert_eq!(status, StatusCode::OK);
+    let node_id = nodes[0]["id"].as_str().unwrap().to_owned();
+
+    // 同校非 owner 不能 purge。
+    let (status, body) = call(
+        &app,
+        Method::POST,
+        &format!("/api/drive/nodes/{node_id}/purge"),
+        Some(&other),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["code"], "E_DRIVE_FORBIDDEN");
+
+    let (status, report) = call(
+        &app,
+        Method::POST,
+        &format!("/api/drive/nodes/{node_id}/purge"),
+        Some(&auth),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(report["purgedNodes"], 1);
+    assert_eq!(report["deletedObjects"], 1);
+    assert_eq!(report["freedBytes"], 16);
+
+    let (status, quota) = call(&app, Method::GET, "/api/drive/quota", Some(&auth), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(quota["usedBytes"], 0);
+    assert_eq!(quota["fileCount"], 0);
+    let (status, nodes) = call(&app, Method::GET, "/api/drive/nodes", Some(&auth), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(nodes.as_array().unwrap().len(), 0);
+
+    // 再次 purge 已删除节点返回 NotFound。
+    let (status, body) = call(
+        &app,
+        Method::POST,
+        &format!("/api/drive/nodes/{node_id}/purge"),
+        Some(&auth),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(body["code"], "E_DRIVE_NOT_FOUND");
+}

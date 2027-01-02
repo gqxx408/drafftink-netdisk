@@ -57,6 +57,7 @@ export NETDISK_RATE_WINDOW_SECS=60
 export NETDISK_RATE_UPLOAD_SUBJECT=30
 export NETDISK_RATE_UPLOAD_IP=60
 export NETDISK_RATE_FAIL_CLOSED=0        # Redis 故障时默认放行；严格环境设 1（且必须配置 Redis）
+export NETDISK_TRASH_RETENTION_DAYS=30   # 回收站保留天数；超期节点由服务端每小时定时彻底清理
 cargo run --release -p netdisk-api
 ```
 
@@ -140,6 +141,7 @@ MSYS_NO_PATHCONV=1 podman run -d --name netdisk-api \\
 | POST | `/api/drive/nodes` | `createDir` / `rename` / `move` |
 | DELETE | `/api/drive/nodes/{id}` | 逻辑删除，进入回收站 |
 | POST | `/api/drive/nodes/{id}/restore` | 从回收站恢复 |
+| POST | `/api/drive/nodes/{id}/purge` | **永久删除**（不可逆）：目录递归整棵子树；共享对象只递减 `ref_count`，最后一个引用被释放时先删 Silo 对象再删元数据行；返回 `purgedNodes`/`deletedObjects`/`freedBytes` |
 | POST | `/api/drive/shares` | 签发能力卡券并发布 `file.shared` |
 | POST | `/api/drive/shares/{jti}/revoke` | 即时撤销，共用身份服务撤销表 |
 | GET | `/api/drive/events` | 订阅本人可见事件，支持 `since`/`limit` |
@@ -150,7 +152,7 @@ MSYS_NO_PATHCONV=1 podman run -d --name netdisk-api \\
 1. **内容哈希复核**：multipart ETag 不作为秒传依据。上传 PUT 时把客户端计算的 SHA-256 写进 `x-amz-meta-content-sha256`，完成时 HEAD 校验大小与元数据哈希；若 Silo 目标 release 不支持该元数据，需要改为服务端按 Key 下载后计算哈希的兜底路径。
 2. **幂等**：`device_id + actor_id + change_id` 先读 Redis 快路径、再读 PG 持久层，命中回填 Redis；写入先落 PG 再更新 Redis，Redis 故障自动降级且不影响主流程。重放返回同一 `UploadIntent`。限流仍属 M3。
 3. **配额**：按角色静态预算（`quota_bytes`），上传预检与 `GET /api/drive/quota` 共用同一口径——`usedBytes` 为 `drive_file.owner_id` 归属的全部文件行（含历史版本对象，秒传复用不重复计字节），`reservedBytes` 为 `pending`/`uploading` 且未过期的在途上传，`availableBytes = quotaBytes - usedBytes - reservedBytes`（饱和减法）。未完成/取消/过期的上传不占预留，秒传免增字节。真正的班级/学校三级配额与超额结算仍待实现。
-4. **版本**：应用级 `drive_file_version` 表是唯一版本口径，`FileRef.version_id` 为 `vN`；`chain_id` 稳定，节点可切到任意历史版本。上传带 `versionOf` 即续写版本链（秒传也形成版本，不重复存字节）。Silo 的 `x-amz-version-id` 仅作可选元数据 `s3VersionId` 记录，**绝不依赖** Silo 的版本/对象锁能力。
+4. **版本与回收站**：应用级 `drive_file_version` 表是唯一版本口径，`FileRef.version_id` 为 `vN`；`chain_id` 稳定，节点可切到任意历史版本。上传带 `versionOf` 即续写版本链（秒传也形成版本，不重复存字节）。Silo 的 `x-amz-version-id` 仅作可选元数据 `s3VersionId` 记录，**绝不依赖** Silo 的版本/对象锁能力。回收站保留期默认 30 天（`NETDISK_TRASH_RETENTION_DAYS`），服务端每小时执行 `purge_expired_trash`：目录递归整棵子树，共享对象只递减 `ref_count`，最后一个引用释放时先删 Silo 对象（DELETE 幂等可重试）再删文件/版本/加密记录行，全程按记录自身 `school_id` 处理并写系统级审计（`node.purge.auto`）。
 5. **Silo 合规**：只走 S3 HTTP API，不改源码、不随产品分发二进制；`ObjectStore` trait 保留可替换性。
 6. **身份**：已跟随 `drafftink-id` 切到 RS256/JWKS，与 id 共享密钥环目录并校验 `aud=drive`。上游 LDAP/OIDC/企微的**端口与映射层已就位**（`netdisk-ports/src/identity.rs`）：`UpstreamProvider` trait + `UpstreamIdentity` DTO + `IdentityMappingConfig` 默认拒绝映射（组规则优先于邮箱域，本地 actor id 加 provider 前缀，不信任上游 school_hint），5 个映射测试覆盖拒绝/优先级/撞号。真实 LDAP/OIDC/企微 provider 实现与 token 兑换端点未接（需外部服务配置），当前本地 JWT 仍只由 `drafftink-id` 签发。
 7. **限流**：axum 中间件按 `主体 + 客户端 IP` 双维度计数，任一超限返回 `E_DRIVE_RATE_LIMITED` / 429 与 `Retry-After`；上传/下载/分享/节点操作分档。验签失败的 token 按 SHA-256 摘要做匿名维度计数，绝不把 token 明文写进 Redis key。Redis 故障默认放行，开启 `NETDISK_RATE_FAIL_CLOSED=1` 时则拒绝启动/请求。健康检查不限流。
@@ -221,4 +223,4 @@ stable-YYYYMMDD-N
 
 普通 push 的 CI 也会跑全平台构建，但未配置签名 secret 时只产出未签名 RPM 并给出 warning；只有 Release workflow 强制要求签名 secret。
 
-测试覆盖：对象 Key 去标识化与路径穿越拒绝、角色权限矩阵、配额溢出、分片计划、幂等重放与分层回退、取消语义、哈希不一致拒绝、跨租户拒绝、秒传引用、版本链列表/激活/按版本下载/秒传续版、分享撤销即时生效、限流 429/Retry-After/IP 维度/fail-open 与 fail-closed、L3+ 密钥轮换与 AAD 篡改拒绝/双人复核/禁止分享/事件脱敏、HTTP 层鉴权/错误码/主流程与版本路由。`REDIS_URL` 指向测试实例后可运行被忽略的 Redis SET NX EX 与限流原子计数集成用例。客户端测试覆盖状态机非法迁移、分片边界、冲突命名、重试白名单、SQLite 队列与 ETag 持久化、token 注入、错误码解析、L3+ 分片加密解密与路径穿越拒绝。
+测试覆盖：对象 Key 去标识化与路径穿越拒绝、角色权限矩阵、配额溢出、真实占用与在途预留、分片计划、幂等重放与分层回退、取消语义、哈希不一致拒绝、跨租户拒绝、秒传引用、版本链列表/激活/按版本下载/秒传续版、永久删除（对象释放/共享引用保留/目录递归/保留期清理/权限拒绝）、分享撤销即时生效、限流 429/Retry-After/IP 维度/fail-open 与 fail-closed、L3+ 密钥轮换与 AAD 篡改拒绝/双人复核/禁止分享/事件脱敏、HTTP 层鉴权/错误码/主流程与版本路由。`REDIS_URL` 指向测试实例后可运行被忽略的 Redis SET NX EX 与限流原子计数集成用例。客户端测试覆盖状态机非法迁移、分片边界、冲突命名、重试白名单、SQLite 队列与 ETag 持久化、token 注入、错误码解析、L3+ 分片加密解密与路径穿越拒绝。

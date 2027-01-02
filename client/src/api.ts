@@ -6,6 +6,7 @@ import type {
   NodeView,
   PendingOp,
   ProgressEvent,
+  PurgeStats,
   QuotaView,
   ShareView,
   UploadTask,
@@ -73,6 +74,9 @@ export const api = {
   },
   quota(): Promise<QuotaView> {
     return invoke("quota");
+  },
+  purgeNode(nodeId: string): Promise<PurgeStats> {
+    return invoke("purge_node", { nodeId });
   },
   queueRename(nodeId: string, name: string): Promise<void> {
     return invoke("queue_rename", { nodeId, name });

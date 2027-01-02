@@ -1,6 +1,7 @@
 import { computed, ref } from "vue";
 import { defineStore } from "pinia";
 import { api, listenProgress, normalizeError } from "../api";
+import { formatSize } from "../utils";
 import type {
   EventPage,
   FileVersion,
@@ -286,6 +287,27 @@ export const useDriveStore = defineStore("drive", () => {
     }
   }
 
+  async function purgeNode(nodeId: string, name: string): Promise<void> {
+    if (
+      !window.confirm(
+        `永久删除「${name}」？对象字节与全部版本将不可恢复。`,
+      )
+    ) {
+      return;
+    }
+    try {
+      const stats = await api.purgeNode(nodeId);
+      await Promise.all([refresh(), refreshQuota()]);
+      pushToast(
+        "已永久删除",
+        `${stats.deletedObjects} 个对象 · 释放 ${formatSize(stats.freedBytes)}`,
+        "ok",
+      );
+    } catch (err) {
+      notifyError(err);
+    }
+  }
+
   async function queueRename(nodeId: string, name: string): Promise<void> {
     try {
       await api.queueRename(nodeId, name);
@@ -420,6 +442,7 @@ export const useDriveStore = defineStore("drive", () => {
     downloadFile,
     queueDelete,
     queueRestore,
+    purgeNode,
     queueRename,
     renameNode,
     loadVersions,

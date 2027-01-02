@@ -10,8 +10,8 @@ use drafftink_contracts::FileRef;
 use drive_core::DriveClient;
 use drive_ports::{
     DriveError, DriveResult, EventPage, FileVersion, NodeMutation, NodeView, PathPolicy, PendingOp,
-    PendingOpKind, ProgressEvent, ProgressSink, QuotaView, Sensitivity, ShareView, TokenProvider,
-    UploadTask,
+    PendingOpKind, ProgressEvent, ProgressSink, PurgeStats, QuotaView, Sensitivity, ShareView,
+    TokenProvider, UploadTask,
 };
 use drive_storage_sqlite::SqliteRepo;
 use drive_transport::HttpTransport;
@@ -450,6 +450,14 @@ async fn quota(state: State<'_, AppState>) -> Result<QuotaView, CommandError> {
 }
 
 #[tauri::command]
+async fn purge_node(
+    state: State<'_, AppState>,
+    node_id: String,
+) -> Result<PurgeStats, CommandError> {
+    Ok(runtime(&state)?.purge_node(&node_id).await?)
+}
+
+#[tauri::command]
 async fn queue_rename(
     state: State<'_, AppState>,
     node_id: String,
@@ -538,6 +546,7 @@ pub fn run() {
             activate_version,
             events,
             quota,
+            purge_node,
             queue_rename,
             queue_delete,
             queue_restore,

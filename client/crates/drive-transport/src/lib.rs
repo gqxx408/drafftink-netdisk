@@ -7,8 +7,8 @@ use async_trait::async_trait;
 use drafftink_contracts::FileRef;
 use drive_ports::{
     CreateUploadRequest, DownloadLink, DriveError, DriveResult, EventPage, FileVersion, HeaderPair,
-    NodeMutation, NodeView, PartEtag, PresignedPart, QuotaView, ShareView, TokenProvider,
-    Transport, UploadIntent,
+    NodeMutation, NodeView, PartEtag, PresignedPart, PurgeStats, QuotaView, ShareView,
+    TokenProvider, Transport, UploadIntent,
 };
 use reqwest::{header::AUTHORIZATION, Client, Method, Response, StatusCode};
 use serde::de::DeserializeOwned;
@@ -233,6 +233,16 @@ impl Transport for HttpTransport {
         self.json(
             Method::POST,
             self.endpoint(&format!("api/drive/nodes/{node_id}/restore"))?,
+            None,
+            None,
+        )
+        .await
+    }
+
+    async fn purge_node(&self, node_id: &str) -> DriveResult<PurgeStats> {
+        self.json(
+            Method::POST,
+            self.endpoint(&format!("api/drive/nodes/{node_id}/purge"))?,
             None,
             None,
         )

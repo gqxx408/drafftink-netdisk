@@ -81,6 +81,8 @@ pub struct Config {
     /// 未设置时只用 PG 持久层；设置后 Redis 作为快路径，故障自动降级。
     pub redis_url: Option<String>,
     pub idempotency_secs: i64,
+    /// 回收站保留天数；超过后由定时任务彻底删除对象与元数据。
+    pub trash_retention_days: u64,
     pub limits: RateLimits,
     pub migrate_on_start: bool,
 }
@@ -127,6 +129,7 @@ impl Config {
                 Ok(raw) => raw.parse::<i64>().map_err(|_| NetError::InvalidArgument)?,
                 Err(_) => 7 * 24 * 3600,
             },
+            trash_retention_days: env_num("NETDISK_TRASH_RETENTION_DAYS", 30)?,
             limits: RateLimits::from_env()?,
             migrate_on_start: env::var("NETDISK_MIGRATE")
                 .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true")),

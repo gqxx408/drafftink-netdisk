@@ -418,3 +418,15 @@ pub struct QuotaView {
     pub file_count: u64,
     pub pending_upload_count: u64,
 }
+
+/// 永久删除（purge）结果统计。对象删除是真实不可逆动作，统计只含计数与字节数。
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PurgeReport {
+    /// 实际删除的节点行数（含目录与其子树）。
+    pub purged_nodes: u64,
+    /// 最后一个引用被释放的文件数；对应 Silo 对象删除与元数据行清理。
+    pub deleted_objects: u64,
+    /// 释放的真实存储字节（按被删除的 drive_file.size_bytes 累计）。
+    pub freed_bytes: u64,
+}

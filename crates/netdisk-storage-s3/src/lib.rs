@@ -199,6 +199,13 @@ impl ObjectStore for S3ObjectStore {
         Ok(())
     }
 
+    async fn delete_object(&self, object_key: &str) -> NetResult<()> {
+        // S3 DELETE 对不存在的 Key 也返回 2xx，重试安全。
+        self.signed_request(Method::DELETE, object_key, &[], &[], &[])
+            .await?;
+        Ok(())
+    }
+
     async fn head_object(&self, object_key: &str) -> NetResult<ObjectHead> {
         let response = self
             .signed_request(Method::HEAD, object_key, &[], &[], &[])

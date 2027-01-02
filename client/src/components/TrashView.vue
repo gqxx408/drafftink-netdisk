@@ -35,7 +35,9 @@ function retention(raw: string | null): string {
           <td>{{ retention(node.deletedAt) }}</td>
           <td>
             <button class="btn btn-sm" @click="store.queueRestore(node.id)">恢复</button>
-            <button class="btn btn-sm btn-danger" disabled title="API 尚未提供永久删除">永久删除</button>
+            <button class="btn btn-sm btn-danger" @click="store.purgeNode(node.id, node.name)">
+              永久删除
+            </button>
           </td>
         </tr>
         <tr v-if="store.deletedNodes.length === 0"><td colspan="5" class="empty-detail">回收站为空</td></tr>

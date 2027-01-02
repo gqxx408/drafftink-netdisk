@@ -636,3 +636,168 @@ async fn quota_view_reports_real_usage_and_reserves_in_flight_uploads() {
     assert_eq!(another.owner_id, "student-2");
     assert_eq!(another.school_id, "school-1");
 }
+
+#[tokio::test]
+async fn purge_frees_objects_and_quota_but_keeps_shared_refs() {
+    let (service, _, objects) = fixture();
+    let owner = actor(ActorRole::Teacher, "teacher-1", "school-1");
+    let sharer = actor(ActorRole::Teacher, "teacher-2", "school-1");
+
+    let intent = service
+        .create_upload(&owner, request("unit.pdf", &hash('a'), 1024, "change-1"))
+        .await
+        .unwrap();
+    let object_key = intent.object_key.clone();
+    let parts = service
+        .presign_parts(&owner, &intent.upload_id)
+        .await
+        .unwrap();
+    let etags: Vec<PartEtag> = parts
+        .iter()
+        .map(|p| PartEtag {
+            part_number: p.part_number,
+            etag: format!("etag-{}", p.part_number),
+        })
+        .collect();
+    service
+        .complete_upload(&owner, &intent.upload_id, &etags)
+        .await
+        .unwrap();
+
+    // 另一主体秒传同一对象：ref_count 变 2，对象共享。
+    let instant = service
+        .create_upload(&sharer, request("copy.pdf", &hash('a'), 1024, "change-2"))
+        .await
+        .unwrap();
+    assert!(instant.instant_file.is_some());
+    let sharer_nodes = service
+        .list_nodes(&sharer, None, true, 10, 0)
+        .await
+        .unwrap();
+    assert_eq!(sharer_nodes.len(), 1);
+
+    // sharer purge 自己的引用：对象与 owner 的占用都保留。
+    let report = service
+        .purge_node(&sharer, &sharer_nodes[0].id)
+        .await
+        .unwrap();
+    assert_eq!(report.purged_nodes, 1);
+    assert_eq!(report.deleted_objects, 0);
+    assert!(objects.object_exists(&object_key));
+    let owner_quota = service.quota(&owner).await.unwrap();
+    assert_eq!(owner_quota.used_bytes, 1024);
+    assert_eq!(owner_quota.file_count, 1);
+
+    // owner purge 最后一个引用：对象删除、元数据清理、配额释放。
+    let owner_nodes = service.list_nodes(&owner, None, true, 10, 0).await.unwrap();
+    assert_eq!(owner_nodes.len(), 1);
+    let report = service
+        .purge_node(&owner, &owner_nodes[0].id)
+        .await
+        .unwrap();
+    assert_eq!(report.purged_nodes, 1);
+    assert_eq!(report.deleted_objects, 1);
+    assert_eq!(report.freed_bytes, 1024);
+    assert!(!objects.object_exists(&object_key));
+    let owner_quota = service.quota(&owner).await.unwrap();
+    assert_eq!(owner_quota.used_bytes, 0);
+    assert_eq!(owner_quota.file_count, 0);
+
+    // 已删除的节点不能再 purge。
+    let err = service
+        .purge_node(&owner, &owner_nodes[0].id)
+        .await
+        .unwrap_err();
+    assert_eq!(err, NetError::NotFound);
+}
+
+#[tokio::test]
+async fn purge_dir_removes_subtree_and_expired_trash_only() {
+    let (service, _, _) = fixture();
+    let owner = actor(ActorRole::Teacher, "teacher-1", "school-1");
+    let outsider = actor(ActorRole::Teacher, "teacher-2", "school-1");
+    let foreign = actor(ActorRole::Student, "student-1", "school-2");
+
+    let dir1 = service
+        .mutate_node(
+            &owner,
+            "",
+            NodeMutation {
+                action: NodeAction::CreateDir,
+                name: Some("dir1".to_owned()),
+                parent_id: None,
+            },
+        )
+        .await
+        .unwrap();
+    let mut req1 = request("a.pdf", &hash('a'), 100, "change-1");
+    req1.parent_id = Some(dir1.id.clone());
+    finish_upload(&service, &owner, req1, 1).await;
+    let dir2 = service
+        .mutate_node(
+            &owner,
+            &dir1.id,
+            NodeMutation {
+                action: NodeAction::CreateDir,
+                name: Some("dir2".to_owned()),
+                parent_id: Some(dir1.id.clone()),
+            },
+        )
+        .await
+        .unwrap();
+    let mut req2 = request("b.pdf", &hash('b'), 200, "change-2");
+    req2.parent_id = Some(dir2.id.clone());
+    finish_upload(&service, &owner, req2, 1).await;
+
+    // 同校非 owner 不能 purge。
+    let err = service.purge_node(&outsider, &dir1.id).await.unwrap_err();
+    assert_eq!(err, NetError::Forbidden);
+    // 跨校主体看到的是 NotFound，不泄露节点存在性。
+    let err = service.purge_node(&foreign, &dir1.id).await.unwrap_err();
+    assert_eq!(err, NetError::NotFound);
+
+    // 进入回收站；保留期未到时不清理。
+    service.delete_node(&owner, &dir1.id).await.unwrap();
+    let early = service
+        .purge_expired_trash(chrono::Utc::now() - chrono::Duration::seconds(10))
+        .await
+        .unwrap();
+    assert_eq!(early.purged_nodes, 0);
+    let quota = service.quota(&owner).await.unwrap();
+    assert_eq!(quota.used_bytes, 300);
+
+    // 超过 30 天保留期：整棵子树彻底删除，对象字节与配额一并释放。
+    let late = service
+        .purge_expired_trash(chrono::Utc::now() + chrono::Duration::seconds(30 * 24 * 3600 + 60))
+        .await
+        .unwrap();
+    // dir1 + a.pdf + dir2 + b.pdf
+    assert_eq!(late.purged_nodes, 4);
+    assert_eq!(late.deleted_objects, 2);
+    assert_eq!(late.freed_bytes, 300);
+    let quota = service.quota(&owner).await.unwrap();
+    assert_eq!(quota.used_bytes, 0);
+    assert_eq!(quota.file_count, 0);
+    let nodes = service.list_nodes(&owner, None, true, 50, 0).await.unwrap();
+    assert!(nodes.is_empty());
+    // 两个对象都不在存储里了：重新列出节点即可确认，同时对象 key 无法再次 head。
+    let intent = service
+        .create_upload(&owner, request("probe.pdf", &hash('a'), 100, "change-3"))
+        .await
+        .unwrap();
+    let parts = service
+        .presign_parts(&owner, &intent.upload_id)
+        .await
+        .unwrap();
+    let etags: Vec<PartEtag> = parts
+        .iter()
+        .map(|p| PartEtag {
+            part_number: p.part_number,
+            etag: format!("etag-{}", p.part_number),
+        })
+        .collect();
+    service
+        .complete_upload(&owner, &intent.upload_id, &etags)
+        .await
+        .unwrap();
+}

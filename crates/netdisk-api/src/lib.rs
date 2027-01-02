@@ -354,6 +354,7 @@ where
         .route("/api/drive/nodes", get(list_nodes).post(mutate_node))
         .route("/api/drive/nodes/{id}", delete(delete_node))
         .route("/api/drive/nodes/{id}/restore", post(restore_node))
+        .route("/api/drive/nodes/{id}/purge", post(purge_node))
         .route("/api/drive/shares", post(create_share))
         .route("/api/drive/shares/{jti}/revoke", post(revoke_share))
         .route("/api/drive/events", get(events))
@@ -780,6 +781,26 @@ where
     Ok(Json(state.service.quota(&actor).await.map_err(ApiError)?))
 }
 
+async fn purge_node<R, O, C>(
+    State(state): State<AppState<R, O, C>>,
+    headers: HeaderMap,
+    Path(node_id): Path<String>,
+) -> ApiResult<Json<netdisk_ports::PurgeReport>>
+where
+    R: DriveRepo + 'static,
+    O: ObjectStore,
+    C: CapabilityPort,
+{
+    let actor = current_actor(&state, &headers).await?;
+    Ok(Json(
+        state
+            .service
+            .purge_node(&actor, &node_id)
+            .await
+            .map_err(ApiError)?,
+    ))
+}
+
 /// 按配置组装网盘模块 Router，供独立二进制与四合一网关共用。
 ///
 /// 保留所有安全红线：验签只走 drafftink-id 的 JWKS 公钥（本服务不持有任何身份
@@ -872,9 +893,30 @@ async fn build_router_inner(config: &Config, standalone: bool) -> NetResult<Rout
             .with_encryption(drive_keys)
             .with_ttl(TtlConfig {
                 idempotency_secs: config.idempotency_secs,
+                trash_retention_secs: config.trash_retention_days as i64 * 24 * 3600,
                 ..TtlConfig::default()
             }),
     );
+    // 回收站保留期清理：每小时执行一次，首次 tick 立即清理启动前积压的过期节点。
+    let trash_cleaner = service.clone();
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(std::time::Duration::from_secs(3600));
+        loop {
+            ticker.tick().await;
+            match trash_cleaner.purge_expired_trash(chrono::Utc::now()).await {
+                Ok(report) if report.purged_nodes > 0 => {
+                    tracing::info!(
+                        purged_nodes = report.purged_nodes,
+                        deleted_objects = report.deleted_objects,
+                        freed_bytes = report.freed_bytes,
+                        "回收站过期清理完成"
+                    );
+                }
+                Ok(_) => {}
+                Err(_) => tracing::warn!("回收站过期清理失败，等待下一轮"),
+            }
+        }
+    });
     let limiter: Option<Arc<dyn RateLimiter>> = match &config.redis_url {
         Some(url) => match RedisRateLimiter::new(url) {
             Ok(limiter) => Some(Arc::new(limiter)),

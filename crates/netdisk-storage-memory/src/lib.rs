@@ -322,6 +322,67 @@ impl DriveRepo for MemoryRepo {
         self.insert_node(node).await
     }
 
+    async fn list_child_nodes(
+        &self,
+        school_id: &str,
+        parent_id: &str,
+    ) -> NetResult<Vec<NodeRecord>> {
+        let mut nodes: Vec<NodeRecord> = self
+            .state
+            .lock()
+            .expect("mutex poisoned")
+            .nodes
+            .values()
+            .filter(|n| n.school_id == school_id && n.parent_id.as_deref() == Some(parent_id))
+            .cloned()
+            .collect();
+        nodes.sort_by_key(|a| (a.created_at, a.id.clone()));
+        Ok(nodes)
+    }
+
+    async fn delete_node_row(&self, school_id: &str, node_id: &str) -> NetResult<()> {
+        let mut state = self.state.lock().expect("mutex poisoned");
+        match state.nodes.get(node_id) {
+            Some(node) if node.school_id == school_id => {
+                state.nodes.remove(node_id);
+                Ok(())
+            }
+            _ => Err(NetError::NotFound),
+        }
+    }
+
+    async fn delete_file(&self, school_id: &str, file_id: &str) -> NetResult<()> {
+        let mut state = self.state.lock().expect("mutex poisoned");
+        match state.files.get(file_id) {
+            Some(file) if file.school_id == school_id => {
+                state.files.remove(file_id);
+                state.versions.retain(|_, v| v.file_id != file_id);
+                state.encryptions.remove(file_id);
+                Ok(())
+            }
+            _ => Err(NetError::NotFound),
+        }
+    }
+
+    async fn list_trash_expired(
+        &self,
+        cutoff: DateTime<Utc>,
+        limit: i64,
+    ) -> NetResult<Vec<NodeRecord>> {
+        let mut nodes: Vec<NodeRecord> = self
+            .state
+            .lock()
+            .expect("mutex poisoned")
+            .nodes
+            .values()
+            .filter(|n| n.deleted_at.is_some_and(|at| at <= cutoff))
+            .cloned()
+            .collect();
+        nodes.sort_by_key(|a| (a.deleted_at, a.id.clone()));
+        nodes.truncate(limit.max(0) as usize);
+        Ok(nodes)
+    }
+
     async fn insert_upload(&self, upload: &UploadRecord) -> NetResult<()> {
         self.state
             .lock()
@@ -518,7 +579,14 @@ impl MemoryObjectStore {
         Self::default()
     }
 
-    /// 测试用：模拟 S3 侧哈希与客户端声明不一致。
+    /// 测试用：断言对象是否仍存在（永久删除后应消失）。
+    pub fn object_exists(&self, object_key: &str) -> bool {
+        self.objects
+            .lock()
+            .expect("mutex poisoned")
+            .contains_key(object_key)
+    }
+
     pub fn override_object_hash(&self, object_key: &str, hash: &str) {
         if let Some(obj) = self
             .objects
@@ -631,6 +699,15 @@ impl ObjectStore for MemoryObjectStore {
             content_hash: Some(state.content_hash.clone()),
             version_id: state.version_id.clone(),
         })
+    }
+
+    async fn delete_object(&self, object_key: &str) -> NetResult<()> {
+        // 与 S3 DELETE 对齐：对象不存在也算成功，天然幂等可重试。
+        self.objects
+            .lock()
+            .expect("mutex poisoned")
+            .remove(object_key);
+        Ok(())
     }
 }
 

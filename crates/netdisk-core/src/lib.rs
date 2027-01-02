@@ -18,8 +18,8 @@ use netdisk_ports::{
     quota_bytes, AuditEntry, CapabilityPort, CreateUploadRequest, DownloadLink, DriveRepo,
     EncryptionPort, EncryptionRecord, EncryptionStored, EventPage, FileRecord, FileVersionRecord,
     FileVersionView, IdempotencyKey, IdempotencyStore, NodeAction, NodeKind, NodeMutation,
-    NodeRecord, NodeView, ObjectStore, PartEtag, PartRecord, PresignedPart, QuotaView, ShareRecord,
-    ShareRequest, ShareView, UploadIntent, UploadRecord, UploadStatus,
+    NodeRecord, NodeView, ObjectStore, PartEtag, PartRecord, PresignedPart, PurgeReport, QuotaView,
+    ShareRecord, ShareRequest, ShareView, UploadIntent, UploadRecord, UploadStatus,
 };
 use uuid::Uuid;
 
@@ -32,6 +32,8 @@ pub struct TtlConfig {
     pub share_secs: i64,
     /// 幂等记录保留窗口；离线重放在此窗口内有效。
     pub idempotency_secs: i64,
+    /// 回收站保留窗口；超过后由 `purge_expired_trash` 彻底清理。
+    pub trash_retention_secs: i64,
 }
 
 impl Default for TtlConfig {
@@ -42,6 +44,7 @@ impl Default for TtlConfig {
             download_secs: 10 * 60,
             share_secs: 3600,
             idempotency_secs: 7 * 24 * 3600,
+            trash_retention_secs: 30 * 24 * 3600,
         }
     }
 }
@@ -98,13 +101,24 @@ where
         resource_id: &str,
         outcome: &str,
     ) -> NetResult<()> {
+        self.audit_as(&actor.id, action, resource_id, outcome).await
+    }
+
+    /// 系统级审计入口（回收站过期清理等无用户主体的动作）。
+    async fn audit_as(
+        &self,
+        actor_id: &str,
+        action: &str,
+        resource_id: &str,
+        outcome: &str,
+    ) -> NetResult<()> {
         let entry = AuditEntry {
             id: Uuid::new_v4().to_string(),
-            actor_id: actor.id.clone(),
+            actor_id: actor_id.to_owned(),
             action: action.to_owned(),
             resource_id: resource_id.to_owned(),
             outcome: outcome.to_owned(),
-            detail_hash: audit_detail_hash(&actor.id, action, resource_id, outcome),
+            detail_hash: audit_detail_hash(actor_id, action, resource_id, outcome),
             created_at: Utc::now(),
         };
         self.repo.insert_audit(&entry).await
@@ -1103,6 +1117,95 @@ where
             self.audit(actor, "node.restore", node_id, "ok").await?;
         }
         Ok(())
+    }
+
+    // ---------- 永久删除与回收站保留期 ----------
+
+    /// 永久删除节点（文件或目录整棵子树），不可逆。允许作用于未删除节点，
+    /// 便于 owner 直接彻底清理；对象字节在元数据行之前删除，失败时保留元数据可重试。
+    pub async fn purge_node(&self, actor: &Actor, node_id: &str) -> NetResult<PurgeReport> {
+        assert_school_scope(actor, &actor.scope.school_id)?;
+        let node = self
+            .repo
+            .get_node(&actor.scope.school_id, node_id)
+            .await?
+            .ok_or(NetError::NotFound)?;
+        if !can_mutate_node(actor, &node.owner_id) {
+            return Err(NetError::Forbidden);
+        }
+        let mut report = PurgeReport::default();
+        self.purge_subtree_node(&actor.scope.school_id, node, &mut report)
+            .await?;
+        self.audit(actor, "node.purge", node_id, "ok").await?;
+        Ok(report)
+    }
+
+    /// 回收站保留期清理：把 `deleted_at` 超过保留窗口的节点整棵子树彻底删除。
+    /// 系统级动作，无用户主体；单节点失败只记录审计与告警，不阻断整批清理。
+    pub async fn purge_expired_trash(&self, now: chrono::DateTime<Utc>) -> NetResult<PurgeReport> {
+        let cutoff = now - Duration::seconds(self.ttl.trash_retention_secs);
+        let mut report = PurgeReport::default();
+        for node in self.repo.list_trash_expired(cutoff, 500).await? {
+            let mut sub = PurgeReport::default();
+            match self
+                .purge_subtree_node(&node.school_id, node.clone(), &mut sub)
+                .await
+            {
+                Ok(()) => {
+                    report.purged_nodes += sub.purged_nodes;
+                    report.deleted_objects += sub.deleted_objects;
+                    report.freed_bytes += sub.freed_bytes;
+                    self.audit_as("system:trash-retention", "node.purge.auto", &node.id, "ok")
+                        .await?;
+                }
+                Err(_) => {
+                    self.audit_as(
+                        "system:trash-retention",
+                        "node.purge.auto",
+                        &node.id,
+                        "failed",
+                    )
+                    .await?;
+                }
+            }
+        }
+        Ok(report)
+    }
+
+    /// 递归删除子树。共享对象（ref_count > 1）只递减引用，不删字节；
+    /// 最后一个引用被释放时先删对象字节，再删文件行与版本链/加密记录。
+    /// 各查询都带 school_id 过滤；并发窗口内的重复引用递减在单机内网场景可接受。
+    fn purge_subtree_node<'a>(
+        &'a self,
+        school_id: &'a str,
+        node: NodeRecord,
+        report: &'a mut PurgeReport,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = NetResult<()>> + Send + 'a>> {
+        Box::pin(async move {
+            if node.kind == NodeKind::Dir {
+                for child in self.repo.list_child_nodes(school_id, &node.id).await? {
+                    self.purge_subtree_node(school_id, child, report).await?;
+                }
+            }
+            if let Some(file_id) = node.file_id.as_deref() {
+                let file = self
+                    .repo
+                    .get_file(school_id, file_id)
+                    .await?
+                    .ok_or(NetError::NotFound)?;
+                if file.ref_count <= 1 {
+                    self.objects.delete_object(&file.object_key).await?;
+                    self.repo.delete_file(school_id, file_id).await?;
+                    report.deleted_objects += 1;
+                    report.freed_bytes += file.size_bytes;
+                } else {
+                    self.repo.decrement_ref_count(school_id, file_id).await?;
+                }
+            }
+            self.repo.delete_node_row(school_id, &node.id).await?;
+            report.purged_nodes += 1;
+            Ok(())
+        })
     }
 
     // ---------- 分享 ----------

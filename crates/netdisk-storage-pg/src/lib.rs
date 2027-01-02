@@ -544,6 +544,85 @@ impl DriveRepo for PgRepo {
         rows.iter().map(node_from_row).collect()
     }
 
+    async fn list_child_nodes(
+        &self,
+        school_id: &str,
+        parent_id: &str,
+    ) -> NetResult<Vec<NodeRecord>> {
+        let sql = format!(
+            "SELECT {NODE_COLUMNS} FROM drive_node
+             WHERE school_id=$1 AND parent_id=$2
+             ORDER BY created_at, id"
+        );
+        let rows = sqlx::query(&sql)
+            .bind(school_id)
+            .bind(parent_id)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|_| NetError::Storage)?;
+        rows.iter().map(node_from_row).collect()
+    }
+
+    async fn delete_node_row(&self, school_id: &str, node_id: &str) -> NetResult<()> {
+        let result = sqlx::query("DELETE FROM drive_node WHERE school_id=$1 AND id=$2")
+            .bind(school_id)
+            .bind(node_id)
+            .execute(&self.pool)
+            .await
+            .map_err(|_| NetError::Storage)?;
+        if result.rows_affected() == 0 {
+            return Err(NetError::NotFound);
+        }
+        Ok(())
+    }
+
+    async fn delete_file(&self, school_id: &str, file_id: &str) -> NetResult<()> {
+        // 版本链与加密记录随文件行一起消失；对象字节由调用方在删行前先行删除。
+        let mut tx = self.pool.begin().await.map_err(|_| NetError::Storage)?;
+        sqlx::query("DELETE FROM drive_file_version WHERE school_id=$1 AND file_id=$2")
+            .bind(school_id)
+            .bind(file_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| NetError::Storage)?;
+        sqlx::query("DELETE FROM drive_file_encryption WHERE school_id=$1 AND file_id=$2")
+            .bind(school_id)
+            .bind(file_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| NetError::Storage)?;
+        let result = sqlx::query("DELETE FROM drive_file WHERE school_id=$1 AND id=$2")
+            .bind(school_id)
+            .bind(file_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|_| NetError::Storage)?;
+        tx.commit().await.map_err(|_| NetError::Storage)?;
+        if result.rows_affected() == 0 {
+            return Err(NetError::NotFound);
+        }
+        Ok(())
+    }
+
+    async fn list_trash_expired(
+        &self,
+        cutoff: DateTime<Utc>,
+        limit: i64,
+    ) -> NetResult<Vec<NodeRecord>> {
+        let sql = format!(
+            "SELECT {NODE_COLUMNS} FROM drive_node
+             WHERE deleted_at IS NOT NULL AND deleted_at <= $1
+             ORDER BY deleted_at, id LIMIT $2"
+        );
+        let rows = sqlx::query(&sql)
+            .bind(cutoff)
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|_| NetError::Storage)?;
+        rows.iter().map(node_from_row).collect()
+    }
+
     async fn insert_node(&self, node: &NodeRecord) -> NetResult<()> {
         sqlx::query(
             "INSERT INTO drive_node

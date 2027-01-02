@@ -104,6 +104,12 @@ export interface QuotaView {
   pendingUploadCount: number;
 }
 
+export interface PurgeStats {
+  purgedNodes: number;
+  deletedObjects: number;
+  freedBytes: number;
+}
+
 export interface PendingOp {
   id: string;
   kind: string;

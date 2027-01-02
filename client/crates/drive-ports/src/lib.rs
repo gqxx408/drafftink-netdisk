@@ -202,6 +202,15 @@ pub struct QuotaView {
     pub pending_upload_count: u64,
 }
 
+/// 永久删除结果统计；对象删除不可逆，前端必须先确认。
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PurgeStats {
+    pub purged_nodes: u64,
+    pub deleted_objects: u64,
+    pub freed_bytes: u64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateUploadRequest {
@@ -354,6 +363,7 @@ pub trait Transport: Send + Sync {
     async fn mutate_node(&self, node_id: &str, mutation: &NodeMutation) -> DriveResult<NodeView>;
     async fn delete_node(&self, node_id: &str) -> DriveResult<()>;
     async fn restore_node(&self, node_id: &str) -> DriveResult<()>;
+    async fn purge_node(&self, node_id: &str) -> DriveResult<PurgeStats>;
     async fn create_share(
         &self,
         file_id: &str,

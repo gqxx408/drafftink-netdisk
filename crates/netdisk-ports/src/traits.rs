@@ -82,6 +82,23 @@ pub trait DriveRepo: Send + Sync {
     ) -> NetResult<Vec<NodeRecord>>;
     async fn insert_node(&self, node: &NodeRecord) -> NetResult<()>;
     async fn update_node(&self, node: &NodeRecord) -> NetResult<()>;
+    /// 列出直接子节点（含已删除），供永久删除递归整棵子树；不分页，目录深度与宽度有限。
+    async fn list_child_nodes(
+        &self,
+        school_id: &str,
+        parent_id: &str,
+    ) -> NetResult<Vec<NodeRecord>>;
+    /// 删除节点行（不递归）。调用方负责先删除子节点。
+    async fn delete_node_row(&self, school_id: &str, node_id: &str) -> NetResult<()>;
+    /// 删除文件及其版本链与加密记录；调用方必须已确认 ref_count 归零并删除对象字节。
+    async fn delete_file(&self, school_id: &str, file_id: &str) -> NetResult<()>;
+    /// 回收站保留期清理专用：列出 `deleted_at <= cutoff` 的节点（跨学校）。
+    /// 仅限服务端定时任务调用；删除动作仍按记录自身 school_id 处理，不做跨租户读写。
+    async fn list_trash_expired(
+        &self,
+        cutoff: DateTime<Utc>,
+        limit: i64,
+    ) -> NetResult<Vec<NodeRecord>>;
 
     async fn insert_upload(&self, upload: &UploadRecord) -> NetResult<()>;
     async fn get_upload(&self, upload_id: &str) -> NetResult<Option<UploadRecord>>;
@@ -185,6 +202,8 @@ pub trait ObjectStore: Send + Sync {
     ) -> NetResult<Option<String>>;
     async fn abort_upload(&self, object_key: &str, s3_upload_id: &str) -> NetResult<()>;
     async fn head_object(&self, object_key: &str) -> NetResult<ObjectHead>;
+    /// 永久删除对象字节。S3 DELETE 对不存在的 Key 也返回成功，天然可重试。
+    async fn delete_object(&self, object_key: &str) -> NetResult<()>;
 }
 
 /// 能力卡券端口。生产实现由 API 层经 drafftink-id HTTP 接口完成签发/验签/撤销，
