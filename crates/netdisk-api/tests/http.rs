@@ -970,3 +970,122 @@ async fn search_route_requires_auth_and_respects_visibility() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(hits.as_array().unwrap().len(), 0);
 }
+
+#[tokio::test]
+async fn cross_product_file_ref_resolution_honors_bearer_and_capability_gates() {
+    use drafftink_contracts::{drive_file_deep_link, FileRef};
+
+    let (app, tokens) = fixture().await;
+    let owner = token(&tokens, "teacher-1", ActorRole::Teacher);
+    let student = token(&tokens, "student-1", ActorRole::Student);
+    let hash = "e".repeat(64);
+
+    let (_, intent) = call(
+        &app,
+        Method::POST,
+        "/api/drive/uploads",
+        Some(&owner),
+        Some(json!({
+            "name": "asset-photo.jpg", "sizeBytes": 12, "mime": "image/jpeg",
+            "contentHash": hash, "deviceId": "device-ref", "changeId": "change-ref"
+        })),
+    )
+    .await;
+    let upload_id = intent["uploadId"].as_str().unwrap();
+    let (_, _) = call(
+        &app,
+        Method::GET,
+        &format!("/api/drive/uploads/{upload_id}/parts"),
+        Some(&owner),
+        None,
+    )
+    .await;
+    let (status, file) = call(
+        &app,
+        Method::POST,
+        &format!("/api/drive/uploads/{upload_id}/complete"),
+        Some(&owner),
+        Some(json!({ "parts": [{ "partNumber": 1, "etag": "etag-ref" }] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let file_id = file["fileId"].as_str().unwrap();
+    let object_key = file["objectKey"].as_str().unwrap().to_owned();
+
+    // Bearer 解析：只返回 FileRef，不返回下载 URL。
+    let (status, body) = call(
+        &app,
+        Method::GET,
+        &format!("/api/drive/refs/{file_id}"),
+        Some(&owner),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.get("url").is_none(), "引用解析不应签发下载 URL");
+    let reference: FileRef = serde_json::from_value(body).unwrap();
+    assert!(reference.is_well_formed());
+    assert!(reference.belongs_to_school("school-1"));
+    assert_eq!(reference.file_id, file_id);
+    assert_eq!(reference.object_key, object_key);
+    assert_eq!(reference.content_hash, hash);
+
+    // 无卡券的学生主体不能解析他人文件。
+    let (status, body) = call(
+        &app,
+        Method::GET,
+        &format!("/api/drive/refs/{file_id}"),
+        Some(&student),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["code"], "E_DRIVE_FORBIDDEN");
+
+    let (status, share) = call(
+        &app,
+        Method::POST,
+        "/api/drive/shares",
+        Some(&owner),
+        Some(json!({ "fileId": file_id, "permission": "viewer", "ttlSeconds": 600 })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let capability = share["capabilityToken"].as_str().unwrap().to_owned();
+    let jti = share["jti"].as_str().unwrap().to_owned();
+
+    // 免登录凭卡券解析，响应可组装安全深链。
+    let (status, body) = call(
+        &app,
+        Method::GET,
+        &format!("/api/drive/refs/{file_id}?capability={capability}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let reference: FileRef = serde_json::from_value(body).unwrap();
+    assert_eq!(reference.capability_jti.as_deref(), Some(jti.as_str()));
+    assert!(drive_file_deep_link(&reference.file_id, &jti).starts_with("drafftink://drive/open?"));
+
+    // 撤销即时生效。
+    let (status, _) = call(
+        &app,
+        Method::POST,
+        &format!("/api/drive/shares/{jti}/revoke"),
+        Some(&owner),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = call(
+        &app,
+        Method::GET,
+        &format!("/api/drive/refs/{file_id}?capability={capability}"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["code"], "E_DRIVE_CAPABILITY_EXPIRED");
+}

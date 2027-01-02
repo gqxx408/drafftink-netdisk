@@ -488,6 +488,73 @@ impl DriveLinkClient {
         Ok(UploadOutcome { file, share })
     }
 
+    /// 校验跨产品 `FileRef`：取回网盘侧权威引用，不下载文件字节、不签发下载 URL。
+    ///
+    /// `expected_sha256` 可用于核对深链携带的 `docHash` 或业务记录的哈希。
+    pub async fn resolve_file_ref(
+        &self,
+        file_id: &str,
+        expected_sha256: Option<&str>,
+    ) -> Result<FileRef, LinkError> {
+        if file_id.trim().is_empty() {
+            return Err(LinkError::Config("file_id 不能为空".into()));
+        }
+        let reference: FileRef = self
+            .send(
+                self.http
+                    .get(self.url(&format!("api/drive/refs/{file_id}"))),
+            )
+            .await?;
+        Self::check_ref(&reference, file_id, expected_sha256)?;
+        Ok(reference)
+    }
+
+    /// 仅凭分享能力卡券解析引用（接收端免登录），用于核验深链引用与撤销状态。
+    pub async fn resolve_file_ref_by_capability(
+        &self,
+        file_id: &str,
+        capability_token: &str,
+        expected_sha256: Option<&str>,
+    ) -> Result<FileRef, LinkError> {
+        if file_id.trim().is_empty() || capability_token.trim().is_empty() {
+            return Err(LinkError::Config("file_id 与 capability 不能为空".into()));
+        }
+        let url = format!(
+            "{}?capability={}",
+            self.url(&format!("api/drive/refs/{file_id}")),
+            urlencode(capability_token)
+        );
+        let reference: FileRef = self.send(self.http.get(url)).await?;
+        Self::check_ref(&reference, file_id, expected_sha256)?;
+        Ok(reference)
+    }
+
+    fn check_ref(
+        reference: &FileRef,
+        file_id: &str,
+        expected_sha256: Option<&str>,
+    ) -> Result<(), LinkError> {
+        if !reference.is_well_formed() || reference.file_id != file_id {
+            return Err(LinkError::Protocol(
+                "网盘返回的 FileRef 格式非法或与请求 file_id 不一致".into(),
+            ));
+        }
+        if let Some(expected) = expected_sha256 {
+            if expected.len() != 64 || !expected.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err(LinkError::Config(
+                    "expected_sha256 必须是 64 位十六进制 SHA-256".into(),
+                ));
+            }
+            if reference.content_hash != expected {
+                return Err(LinkError::Protocol(format!(
+                    "FileRef.content_hash 与期望不符: 期望 {expected}, 实际 {}",
+                    reference.content_hash
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// 仅凭分享能力卡券下载网盘文件字节（无需 Bearer 身份 token）。
     ///
     /// 先换短时预签名下载 URL，再直连对象存储取字节，按 `FileRef.content_hash`
@@ -1040,5 +1107,83 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, LinkError::Config(_)));
+    }
+
+    async fn spawn_ref_mock(hash: String) -> String {
+        let app = Router::new().route(
+            "/api/drive/refs/{id}",
+            get(
+                |Path(id): Path<String>,
+                 headers: HeaderMap,
+                 axum::extract::Query(q): axum::extract::Query<
+                    std::collections::HashMap<String, String>,
+                 >| async move {
+                    let cap = q.get("capability").map(String::as_str).unwrap_or_default();
+                    let auth = headers
+                        .get("authorization")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or_default();
+                    if cap.is_empty() && auth != "Bearer drive-token" {
+                        return (
+                            StatusCode::UNAUTHORIZED,
+                            Json(serde_json::json!({"code":"E_DRIVE_UNAUTHORIZED","message":"missing auth"})),
+                        );
+                    }
+                    if cap == "revoked" {
+                        return (
+                            StatusCode::FORBIDDEN,
+                            Json(serde_json::json!({"code":"E_DRIVE_CAPABILITY_EXPIRED","message":"revoked"})),
+                        );
+                    }
+                    (
+                        StatusCode::OK,
+                        Json(serde_json::json!({
+                            "fileId": id,
+                            "objectKey": format!("d/school-1/1234abcd/aa/{hash}"),
+                            "contentHash": hash,
+                            "sizeBytes": 8,
+                            "mime": "image/jpeg",
+                            "capabilityJti": if cap.is_empty() { None } else { Some("jti-1") }
+                        })),
+                    )
+                },
+            ),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        format!("http://{addr}")
+    }
+
+    #[tokio::test]
+    async fn resolve_file_ref_verifies_bearer_capability_and_hash() {
+        let hash = "a".repeat(64);
+        let base = spawn_ref_mock(hash.clone()).await;
+        let c = client(&base);
+        let reference = c.resolve_file_ref("file-1", Some(&hash)).await.unwrap();
+        assert!(reference.is_well_formed());
+        assert!(reference.belongs_to_school("school-1"));
+        assert_eq!(reference.capability_jti, None);
+
+        let cap_client = DriveLinkClient::capability_only(&base, "receiver").unwrap();
+        let by_cap = cap_client
+            .resolve_file_ref_by_capability("file-1", "cap+jti/1", Some(&hash))
+            .await
+            .unwrap();
+        assert_eq!(by_cap.capability_jti.as_deref(), Some("jti-1"));
+
+        let mismatch = c
+            .resolve_file_ref("file-1", Some(&"0".repeat(64)))
+            .await
+            .unwrap_err();
+        assert!(matches!(mismatch, LinkError::Protocol(_)));
+
+        let revoked = cap_client
+            .resolve_file_ref_by_capability("file-1", "revoked", None)
+            .await
+            .unwrap_err();
+        assert_eq!(revoked.code(), "E_DRIVE_CAPABILITY_EXPIRED");
     }
 }

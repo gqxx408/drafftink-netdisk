@@ -981,6 +981,73 @@ where
         })
     }
 
+    /// 跨产品引用解析（Bearer）：只返回 `FileRef`，不签发下载 URL、不读文件字节。
+    ///
+    /// 供错题本 / 组卷 / 行政 / IM 核验收到的引用是否仍有效、哈希与 MIME 是否一致；
+    /// L3+ 禁止经普通跨产品链路传播，须走双人复核下载。
+    pub async fn resolve_file_ref(&self, actor: &Actor, file_id: &str) -> NetResult<FileRef> {
+        assert_school_scope(actor, &actor.scope.school_id)?;
+        let file = self
+            .repo
+            .get_file(&actor.scope.school_id, file_id)
+            .await?
+            .ok_or(NetError::NotFound)?;
+        if !can_download(actor, &file.owner_id) || file.sensitivity.requires_encryption() {
+            return Err(NetError::Forbidden);
+        }
+        let reference = Self::file_ref(&file, None);
+        if !reference.is_well_formed() {
+            return Err(NetError::Internal);
+        }
+        self.audit(actor, "ref:resolve", file_id, "ok").await?;
+        Ok(reference)
+    }
+
+    /// 跨产品引用解析（仅凭能力卡券）：与 `download_url_by_capability` 同一闸门，
+    /// 但不签发下载 URL，供接收端免登录校验深链引用与卡券撤销状态。
+    pub async fn resolve_file_ref_by_capability(
+        &self,
+        capability_token: &str,
+        file_id: &str,
+    ) -> NetResult<FileRef> {
+        let claims = self
+            .capabilities
+            .verify_share(capability_token, file_id)
+            .await?;
+        let school = &claims.scope.school_id;
+        let file = self
+            .repo
+            .get_file(school, file_id)
+            .await?
+            .ok_or(NetError::NotFound)?;
+        if !claims.scope.allows_school(&file.school_id) {
+            return Err(NetError::ScopeDenied);
+        }
+        let record = self
+            .repo
+            .get_share(&claims.jti)
+            .await?
+            .ok_or(NetError::CapabilityExpired)?;
+        if record.revoked_at.is_some() || record.file_id != file_id {
+            return Err(NetError::CapabilityExpired);
+        }
+        if file.sensitivity.requires_encryption() {
+            return Err(NetError::Forbidden);
+        }
+        let actor = Actor {
+            id: claims.sub.clone(),
+            role: ActorRole::Student,
+            scope: claims.scope.clone(),
+        };
+        let reference = Self::file_ref(&file, Some(claims.jti));
+        if !reference.is_well_formed() {
+            return Err(NetError::Internal);
+        }
+        self.audit(&actor, "ref:resolve:capability", file_id, "ok")
+            .await?;
+        Ok(reference)
+    }
+
     // ---------- 文件树 ----------
 
     pub async fn list_nodes(

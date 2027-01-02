@@ -347,6 +347,7 @@ where
             "/api/drive/files/{id}/share-download",
             get(share_download_url),
         )
+        .route("/api/drive/refs/{id}", get(resolve_file_ref))
         .route(
             "/api/drive/files/{id}/versions",
             get(list_versions).post(activate_version),
@@ -531,6 +532,44 @@ where
         state
             .service
             .download_url_by_capability(&capability, &id)
+            .await
+            .map_err(ApiError)?,
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ResolveRefQuery {
+    capability: Option<String>,
+}
+
+/// 跨产品引用解析：只返回 `FileRef`，不签发下载 URL。
+/// 带 `capability` 时走免登录卡券闸门，否则走 Bearer 身份闸门。
+async fn resolve_file_ref<R, O, C>(
+    State(state): State<AppState<R, O, C>>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Query(query): Query<ResolveRefQuery>,
+) -> ApiResult<Json<drafftink_contracts::FileRef>>
+where
+    R: DriveRepo + 'static,
+    O: ObjectStore,
+    C: CapabilityPort,
+{
+    if let Some(capability) = query.capability.filter(|c| !c.trim().is_empty()) {
+        return Ok(Json(
+            state
+                .service
+                .resolve_file_ref_by_capability(&capability, &id)
+                .await
+                .map_err(ApiError)?,
+        ));
+    }
+    let actor = current_actor(&state, &headers).await?;
+    Ok(Json(
+        state
+            .service
+            .resolve_file_ref(&actor, &id)
             .await
             .map_err(ApiError)?,
     ))
