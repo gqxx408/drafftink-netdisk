@@ -17,7 +17,7 @@
 | M2 分片断点续传 / 版本 / 回收站 | 已完成 | Redis 幂等快路径 + PG 持久层回退；应用级版本链（列表/激活/按版本下载）；客户端 SQLite 持久化 upload_id/ETag，支持重连续传 |
 | M3 权限 / 配额 / 审计 | **已完成**：Redis 双维度限流；L3+ AES-256-GCM 封装加密、独立密钥环与轮换、禁止分享、双人复核下载与审计；RBAC+ABAC、配额预检、真实占用查询与在途预留已具备。搜索索引本产品未建立，事件正文只含 ID/哈希 |
 | M4 五产品互联 | 进行中：contracts 的 `FileRef` / `WhiteboardCardPayload` 与 `drafftink-drive-link` 轻量客户端已就绪，camera（展台拍照）与 drn（`.drn` 快照 + IM 白板快照卡）接入网盘上传/分享 |
-| M5 部署 / 监控 / 压测 | 待实现：Silo pin release、备份恢复演练、指标告警 |
+| M5 部署 / 监控 / 压测 | 部分完成：Silo pin release、生产默认安全基线（TLS 反代 / 强凭据 / Redis 密码）已落地；备份恢复演练、指标告警与压测待实现 |
 
 桌面客户端已完成：`client/` 是独立 Cargo workspace，包含 `drive-ports` / `drive-domain` / `drive-core` / `drive-storage-sqlite` / `drive-transport` / `src-tauri`（bridge）与 Vue 3 + Pinia 前端。M4/M5 仍待实现。
 
@@ -50,7 +50,8 @@ export SILO_SECRET_KEY='<服务端密钥管理注入>'
 export NETDISK_MIGRATE=1                                   # 首次启动建表
 export NETDISK_BIND='127.0.0.1:8080'
 # 可选：配置后 Redis 作为幂等快路径；连不上自动退化为只用 PG
-export NETDISK_REDIS_URL='redis://127.0.0.1:6379/0'
+# 非本机 Redis 必须带密码（redis://:<password>@host:6379/0）或使用 rediss://
+export NETDISK_REDIS_URL='redis://:<REDIS_PASSWORD>@127.0.0.1:6379/0'
 export NETDISK_IDEM_TTL_SECS=604800
 # 限流默认开启（配置 Redis 后）；阈值按动作分档，例：上传 30/分钟/主体、60/分钟/IP
 export NETDISK_RATE_WINDOW_SECS=60
@@ -67,11 +68,14 @@ cargo run --release -p netdisk-api
 
 ```bash
 cp .env.example .env
-# 填写 Podman 上 PG/Silo 的连接参数与密码；生产把 SILO_PUBLIC_ENDPOINT_HOST 改成可达的 https 域名
+# 必须替换所有 CHANGE_ME 占位值，尤其是 REDIS_PASSWORD / POSTGRES_PASSWORD / SILO_ROOT_USER / SILO_ROOT_PASSWORD
+# 生成强随机密码：openssl rand -hex 24（仅 [A-Za-z0-9]，可直接拼进 redis:// URL）
 docker compose --env-file .env run --rm silo-init   # 确认外部 Silo bucket 存在
 docker compose --env-file .env up -d --build
 docker compose --env-file .env logs -f netdisk-api
 ```
+
+Compose 不再带任何可上线的默认密码：PG/Silo/Redis 凭据缺失或仍是 `CHANGE_ME` 占位时启动即报错，服务端 `Config::validate` 也会拒绝占位凭据、公网明文预签名端点与无密码的远程 Redis。Redis 强制 `requirepass`，`NETDISK_REDIS_URL` 自动带密码；`NETDISK_RATE_FAIL_CLOSED` 默认 `1`（Redis 故障拒绝请求），`netdisk-api` 只绑定 `127.0.0.1:8080`，对外发布统一走 TLS 反代。
 
 PG 与 Silo 默认使用 Podman 上已部署的实例：Compose 容器通过 `host.docker.internal` 访问宿主机端口（`POSTGRES_HOST` / `SILO_HOST`），直接运行二进制时改为 `localhost`。Compose 默认只启动 `netdisk-api`、Redis 和一次性的 `silo-init`；旧的 Compose 内置 PG/Silo 保留在 `local` profile 中，需要时用 `docker compose --profile local --env-file .env up -d` 启动。
 
@@ -120,9 +124,29 @@ MSYS_NO_PATHCONV=1 podman run -d --name netdisk-api \\
 
 构建上下文是服务器目录；两个仓库外路径依赖通过 Compose 的 `additional_contexts` 注入（`../drafftink-contracts`、`../drafftink-id`），避免把父目录整个 800 MB 传进 Docker。基础镜像可用 `.env` 里的 `RUST_IMAGE` / `DEBIAN_IMAGE` 覆盖，便于使用本地镜像源；`.dockerignore` 只放行宿主机已编译的 `netdisk-api`。
 
-`SILO_ENDPOINT_HOST` 是服务端在 Docker 网络内访问 Silo 的地址（默认 `http://silo:9000`），`SILO_PUBLIC_ENDPOINT_HOST` 是下发给客户端的预签名 URL 主机（默认 `http://localhost:9000`）。两者分离的签名实现见 `netdisk-storage-s3`。本地 http 只用于开发；生产必须挂 TLS 反代、pin 固定 Silo release 并更换全部默认凭据。
+`SILO_ENDPOINT_HOST` 是服务端在 Docker 网络内访问 Silo 的地址（默认 `http://host.docker.internal:9000`），`SILO_PUBLIC_ENDPOINT_HOST` 是下发给客户端的预签名 URL 主机（默认 `http://localhost:9000`）。两者分离的签名实现见 `netdisk-storage-s3`。本地 http 只用于开发；生产按下一节启用 TLS 反代，并将公网预签名端点切换为 https。Silo 镜像已 pin 固定 release（`RELEASE.2026-12-07T07-00-00Z`）。
 
-`idkeys`、`drivekeys`、`capabilitydb`、`pgdata`、`redisdata`、`silodata` 都是命名卷，重建容器不会丢数据。
+命名卷：`drivekeys`（L3+ KEK）、`redisdata`（幂等与限流），以及 `local` profile 下的 `pgdata`、`silodata`；重建容器不会丢数据。
+
+### 生产安全基线：TLS 反代与凭据
+
+`deploy/nginx/` 提供单一域名的 TLS 反代模板：`/api/*` 与 `/health` 转发到 `netdisk-api:8080`，其余 `/<bucket>/<key>` 路径原样转发到 Silo（默认 `host.docker.internal:9000`，内置 Silo 时设 `SILO_UPSTREAM=silo`）。反代保留原始 `Host` 头并关闭缓冲，使 SigV4 预签名 URL 在 https 域名下依然校验通过；Silo 控制台端口 9001 不暴露。HTTP 80 强制跳转 HTTPS，启用 TLS 1.2/1.3、HSTS 与安全响应头。
+
+```bash
+# 1. 放置学校证书（或测试自签证书）到 deploy/certs/，这两个文件已被 .gitignore 排除
+mkdir -p deploy/certs
+openssl req -x509 -newkey rsa:4096 -nodes -days 365 \
+  -keyout deploy/certs/privkey.pem -out deploy/certs/fullchain.pem \
+  -subj "/CN=drive.example.edu"
+
+# 2. 在 .env 中设置 NETDISK_PUBLIC_HOST=drive.example.edu，
+#    并确认 REDIS_PASSWORD / POSTGRES_PASSWORD / SILO_ROOT_USER / SILO_ROOT_PASSWORD 均为强随机值
+# 3. 叠加 TLS 覆盖文件启动（SILO_PUBLIC_ENDPOINT_HOST 自动覆盖为 https://<NETDISK_PUBLIC_HOST>）
+NETDISK_PUBLIC_HOST=drive.example.edu \
+  docker compose -f docker-compose.yml -f docker-compose.tls.yml --profile tls up -d --build
+```
+
+服务端启动守卫（`Config::validate`）会拒绝：模板占位凭据、Silo access/secret 相同、公网 `http://` 预签名端点、无密码/非 TLS 的远程 Redis、`NETDISK_RATE_FAIL_CLOSED=1` 但未配 Redis。受控内网若确需临时放行明文端点或无密码 Redis，可显式设置 `NETDISK_ALLOW_INSECURE_PUBLIC_ENDPOINT=1` / `NETDISK_ALLOW_INSECURE_REDIS=1`，但不得用于公网部署；守卫只输出违规原因，绝不打印凭据值。
 
 ## API
 
@@ -225,4 +249,4 @@ stable-YYYYMMDD-N
 
 普通 push 的 CI 也会跑全平台构建，但未配置签名 secret 时只产出未签名 RPM 并给出 warning；只有 Release workflow 强制要求签名 secret。
 
-测试覆盖：对象 Key 去标识化与路径穿越拒绝、角色权限矩阵、配额溢出、真实占用与在途预留、全库搜索（可见性/L3+ 排除/通配符转义/空查询）、分片计划、幂等重放与分层回退、取消语义、哈希不一致拒绝、跨租户拒绝、秒传引用、版本链列表/激活/按版本下载/秒传续版、永久删除（对象释放/共享引用保留/目录递归/保留期清理/权限拒绝）、分享撤销即时生效、限流 429/Retry-After/IP 维度/fail-open 与 fail-closed、L3+ 密钥轮换与 AAD 篡改拒绝/双人复核/禁止分享/事件脱敏、HTTP 层鉴权/错误码/主流程与版本路由。`REDIS_URL` 指向测试实例后可运行被忽略的 Redis SET NX EX 与限流原子计数集成用例。客户端测试覆盖状态机非法迁移、分片边界、冲突命名、重试白名单、SQLite 队列与 ETag 持久化、token 注入、错误码解析、L3+ 分片加密解密与路径穿越拒绝。
+测试覆盖：对象 Key 去标识化与路径穿越拒绝、角色权限矩阵、配额溢出、真实占用与在途预留、全库搜索（可见性/L3+ 排除/通配符转义/空查询）、分片计划、幂等重放与分层回退、取消语义、哈希不一致拒绝、跨租户拒绝、秒传引用、版本链列表/激活/按版本下载/秒传续版、永久删除（对象释放/共享引用保留/目录递归/保留期清理/权限拒绝）、分享撤销即时生效、限流 429/Retry-After/IP 维度/fail-open 与 fail-closed、L3+ 密钥轮换与 AAD 篡改拒绝/双人复核/禁止分享/事件脱敏、HTTP 层鉴权/错误码/主流程与版本路由、生产配置守卫（占位凭据/公网明文预签名端点/无密码远程 Redis/fail-closed 依赖）。`REDIS_URL` 指向测试实例后可运行被忽略的 Redis SET NX EX 与限流原子计数集成用例。客户端测试覆盖状态机非法迁移、分片边界、冲突命名、重试白名单、SQLite 队列与 ETag 持久化、token 注入、错误码解析、L3+ 分片加密解密与路径穿越拒绝。

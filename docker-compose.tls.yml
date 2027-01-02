@@ -1,0 +1,33 @@
+# 生产 TLS 覆盖文件，与 docker-compose.yml 叠加使用：
+#   NETDISK_PUBLIC_HOST=drive.example.edu \
+#   docker compose -f docker-compose.yml -f docker-compose.tls.yml --profile tls up -d --build
+#
+# 单一域名同时服务 API 与预签名直传：
+#   /api/*、/health  -> netdisk-api:8080
+#   /<bucket>/*      -> ${SILO_UPSTREAM}:9000（保持 Host 与 SigV4 签名一致）
+services:
+  netdisk-api:
+    environment:
+      # 覆盖本地 .env 中的 http://localhost:9000，客户端收到的预签名 URL 走 https 域名。
+      SILO_PUBLIC_ENDPOINT_HOST: https://${NETDISK_PUBLIC_HOST:?set NETDISK_PUBLIC_HOST}
+      NETDISK_RATE_FAIL_CLOSED: "1"
+
+  proxy:
+    profiles: ["tls"]
+    build:
+      context: .
+      dockerfile: deploy/nginx/Dockerfile
+    depends_on:
+      - netdisk-api
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "80:80"
+      - "443:443"
+    environment:
+      NETDISK_PUBLIC_HOST: ${NETDISK_PUBLIC_HOST:?set NETDISK_PUBLIC_HOST}
+      # 外部 Podman Silo 用 host.docker.internal；--profile local 内置 Silo 时改为 silo。
+      SILO_UPSTREAM: ${SILO_UPSTREAM:-host.docker.internal}
+    volumes:
+      - ./deploy/certs:/etc/nginx/certs:ro
+    restart: unless-stopped

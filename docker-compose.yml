@@ -1,28 +1,33 @@
 services:
   # 可选本地服务：默认不再启动，PG/Silo 改用 Podman 上已部署的实例。
   # 需要旧的 Compose 内置 PG/Silo 时用 --profile local 启动。
+  # 所有凭据均必须在 .env 显式提供，模板不设可上线的弱默认密码。
   postgres:
     profiles: ["local"]
     image: postgres:16-alpine
     environment:
-      POSTGRES_DB: ${POSTGRES_DB:-mydb}
-      POSTGRES_USER: ${POSTGRES_USER:-myuser}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me}
+      POSTGRES_DB: ${POSTGRES_DB:?set POSTGRES_DB in .env}
+      POSTGRES_USER: ${POSTGRES_USER:?set POSTGRES_USER in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set a strong POSTGRES_PASSWORD in .env}
     volumes:
       - pgdata:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-myuser} -d ${POSTGRES_DB:-mydb}"]
+      test: ["CMD-SHELL", "pg_isready -U $$POSTGRES_USER -d $$POSTGRES_DB"]
       interval: 5s
       timeout: 3s
       retries: 12
 
+  # Redis 承载幂等快路径与限流，启用 requirepass；密码只使用 [A-Za-z0-9]，
+  # 以便直接拼进 redis://:<password>@redis:6379/0 而无需 URL 转义。
   redis:
     image: redis:7-alpine
-    command: redis-server --appendonly yes
+    command: ["redis-server", "--appendonly", "yes", "--requirepass", "${REDIS_PASSWORD:?set a strong REDIS_PASSWORD in .env}"]
+    environment:
+      REDIS_PASSWORD: ${REDIS_PASSWORD:?set a strong REDIS_PASSWORD in .env}
     volumes:
       - redisdata:/data
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "redis-cli -a \"$$REDIS_PASSWORD\" ping | grep -q PONG"]
       interval: 5s
       timeout: 3s
       retries: 12
@@ -32,8 +37,8 @@ services:
     image: ${SILO_IMAGE:-pgsty/silo:RELEASE.2026-12-07T07-00-00Z}
     command: server /data --console-address ":9001"
     environment:
-      MINIO_ROOT_USER: ${SILO_ROOT_USER:-minioadmin}
-      MINIO_ROOT_PASSWORD: ${SILO_ROOT_PASSWORD:-change-me-long-password}
+      MINIO_ROOT_USER: ${SILO_ROOT_USER:?set SILO_ROOT_USER in .env}
+      MINIO_ROOT_PASSWORD: ${SILO_ROOT_PASSWORD:?set a strong SILO_ROOT_PASSWORD in .env}
     ports:
       - "9000:9000"
       - "9001:9001"
@@ -48,8 +53,8 @@ services:
       mcli alias set external http://${SILO_HOST:-host.docker.internal}:${SILO_PORT:-9000} "$$SILO_ROOT_USER" "$$SILO_ROOT_PASSWORD" &&
       mcli mb --ignore-existing external/$$SILO_BUCKET
     environment:
-      SILO_ROOT_USER: ${SILO_ROOT_USER:-minioadmin}
-      SILO_ROOT_PASSWORD: ${SILO_ROOT_PASSWORD:-change-me-long-password}
+      SILO_ROOT_USER: ${SILO_ROOT_USER:?set SILO_ROOT_USER in .env}
+      SILO_ROOT_PASSWORD: ${SILO_ROOT_PASSWORD:?set a strong SILO_ROOT_PASSWORD in .env}
       SILO_BUCKET: ${SILO_BUCKET:-drafftink}
     restart: on-failure
 
@@ -74,12 +79,13 @@ services:
         condition: service_completed_successfully
     extra_hosts:
       - "host.docker.internal:host-gateway"
+    # 只本机可达；对外发布由 docker-compose.tls.yml 的 TLS 反代承担。
     ports:
-      - "8080:8080"
+      - "${NETDISK_API_BIND_HOST:-127.0.0.1}:8080:8080"
     environment:
       NETDISK_BIND: 0.0.0.0:8080
-      DATABASE_URL: postgres://${POSTGRES_USER:-myuser}:${POSTGRES_PASSWORD:-change-me}@${POSTGRES_HOST:-host.docker.internal}:${POSTGRES_PORT:-5432}/${POSTGRES_DB:-mydb}
-      NETDISK_REDIS_URL: redis://redis:6379
+      DATABASE_URL: postgres://${POSTGRES_USER:?set POSTGRES_USER in .env}:${POSTGRES_PASSWORD:?set a strong POSTGRES_PASSWORD in .env}@${POSTGRES_HOST:-host.docker.internal}:${POSTGRES_PORT:-5432}/${POSTGRES_DB:?set POSTGRES_DB in .env}
+      NETDISK_REDIS_URL: redis://:${REDIS_PASSWORD:?set a strong REDIS_PASSWORD in .env}@redis:6379/0
       NETDISK_MIGRATE: "1"
       ID_BASE_URL: ${ID_BASE_URL:-http://host.docker.internal:8081}
       ID_SERVICE_TOKEN: ${ID_SERVICE_TOKEN:-}
@@ -87,12 +93,14 @@ services:
       ID_ISSUER: ${ID_ISSUER:-drafftink-id}
       NETDISK_AUDIENCE: ${NETDISK_AUDIENCE:-drive}
       SILO_ENDPOINT_HOST: http://${SILO_HOST:-host.docker.internal}:${SILO_PORT:-9000}
+      # 本地开发可保持 http://localhost:9000；生产务必用 docker-compose.tls.yml 覆盖为 https 域名。
       SILO_PUBLIC_ENDPOINT_HOST: ${SILO_PUBLIC_ENDPOINT_HOST:-http://localhost:9000}
       SILO_BUCKET: ${SILO_BUCKET:-drafftink}
       SILO_REGION: ${SILO_REGION:-us-east-1}
-      SILO_ACCESS_KEY: ${SILO_ROOT_USER:-minioadmin}
-      SILO_SECRET_KEY: ${SILO_ROOT_PASSWORD:-change-me-long-password}
-      NETDISK_RATE_FAIL_CLOSED: ${NETDISK_RATE_FAIL_CLOSED:-0}
+      SILO_ACCESS_KEY: ${SILO_ROOT_USER:?set SILO_ROOT_USER in .env}
+      SILO_SECRET_KEY: ${SILO_ROOT_PASSWORD:?set a strong SILO_ROOT_PASSWORD in .env}
+      # Redis 必启，限流故障默认拒绝（fail-closed）；本地调试可在 .env 置 0。
+      NETDISK_RATE_FAIL_CLOSED: ${NETDISK_RATE_FAIL_CLOSED:-1}
     volumes:
       - drivekeys:/data/drive-keys
 

@@ -1,0 +1,63 @@
+# TLS 反代模板：只由 entrypoint.sh 用 envsubst 精确替换
+# ${NETDISK_PUBLIC_HOST} 与 ${SILO_UPSTREAM}，其余 $host/$http_host 等
+# nginx 变量保持原样（不要放到 /etc/nginx/templates/，默认脚本会全量替换）。
+server {
+    listen 80;
+    listen [::]:80;
+    server_name ${NETDISK_PUBLIC_HOST};
+    return 301 https://$host$request_uri;
+}
+
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    http2 on;
+    server_name ${NETDISK_PUBLIC_HOST};
+
+    ssl_certificate     /etc/nginx/certs/fullchain.pem;
+    ssl_certificate_key /etc/nginx/certs/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_session_cache shared:SSL:10m;
+    ssl_session_timeout 1d;
+    ssl_session_tickets off;
+    ssl_prefer_server_ciphers off;
+
+    add_header Strict-Transport-Security "max-age=63072000; includeSubDomains" always;
+    add_header X-Content-Type-Options "nosniff" always;
+    add_header X-Frame-Options "DENY" always;
+    add_header Referrer-Policy "no-referrer" always;
+    add_header Permissions-Policy "camera=(), microphone=(), geolocation=()" always;
+
+    client_max_body_size 0;
+
+    # API 与健康检查：netdisk-api 端口只绑定容器内，不直接暴露到公网。
+    location /api/ {
+        proxy_pass http://netdisk-api:8080;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_read_timeout 120s;
+    }
+
+    location = /health {
+        proxy_pass http://netdisk-api:8080;
+        proxy_set_header Host $http_host;
+        access_log off;
+    }
+
+    # 预签名直传/下载：路径 /<bucket>/<key> 与 Host 必须和 SigV4 签名一致，
+    # 因此原样转发且不改写 Host；关闭缓冲以支持大文件流式传输。
+    # Silo 控制台（9001）不在此暴露。
+    location / {
+        proxy_pass http://${SILO_UPSTREAM}:9000;
+        proxy_set_header Host $http_host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_request_buffering off;
+        proxy_buffering off;
+        proxy_read_timeout 3600s;
+        proxy_send_timeout 3600s;
+    }
+}
