@@ -264,6 +264,21 @@ export const useDriveStore = defineStore("drive", () => {
     }
   }
 
+  async function downloadAndOpen(
+    fileId: string,
+    suggestedName: string,
+    version: number | null,
+    reviewerToken: string | null,
+  ): Promise<void> {
+    try {
+      await api.downloadAndOpen(fileId, suggestedName, version, reviewerToken);
+      lastError.value = "";
+      pushToast("已打开文件", suggestedName, "ok");
+    } catch (err) {
+      notifyError(err);
+    }
+  }
+
   async function loadVersions(fileId: string): Promise<void> {
     try {
       versions.value = await api.listVersions(fileId);
@@ -467,6 +482,7 @@ export const useDriveStore = defineStore("drive", () => {
     resume,
     cancel,
     downloadFile,
+    downloadAndOpen,
     queueDelete,
     queueRestore,
     purgeNode,

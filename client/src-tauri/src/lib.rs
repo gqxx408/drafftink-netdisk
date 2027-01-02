@@ -158,8 +158,8 @@ fn safe_basename(path: &Path) -> DriveResult<String> {
     Ok(name.to_owned())
 }
 
-/// 避免静默覆盖 uploads 目录里的同名文件。
-fn unique_upload_name(dir: &Path, name: &str) -> DriveResult<String> {
+/// 避免静默覆盖 uploads / downloads 目录里的同名文件。
+fn unique_file_name(dir: &Path, name: &str) -> DriveResult<String> {
     if !dir.join(name).exists() {
         return Ok(name.to_owned());
     }
@@ -197,7 +197,7 @@ async fn pick_upload_files(state: State<'_, AppState>) -> Result<Vec<String>, Co
         let source = file
             .into_path()
             .map_err(|_| CommandError::from(DriveError::invalid("无法读取所选文件路径")))?;
-        let name = unique_upload_name(&upload_root, &safe_basename(&source)?)?;
+        let name = unique_file_name(&upload_root, &safe_basename(&source)?)?;
         let target = upload_root.join(&name);
         let source_copy = source.clone();
         let target_copy = target.clone();
@@ -410,6 +410,51 @@ async fn download(
         .await?)
 }
 
+/// 用系统默认程序打开文件。只接受 downloads 白名单内的相对路径，
+/// 防止把任意路径交给系统 shell。
+fn open_with_system_app(path: &Path) -> DriveResult<()> {
+    #[cfg(target_os = "windows")]
+    let program = "explorer";
+    #[cfg(target_os = "macos")]
+    let program = "open";
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let program = "xdg-open";
+    std::process::Command::new(program)
+        .arg(path)
+        .spawn()
+        .map_err(|_| DriveError::storage("无法调用系统默认程序打开文件"))?;
+    Ok(())
+}
+
+/// 下载文件到 downloads 沙箱（同名自动加序号），再用系统默认程序打开。
+/// 返回实际落盘的相对路径；L3+ 由 Rust core 解密后落盘，字节不经过前端。
+#[tauri::command]
+async fn download_and_open(
+    state: State<'_, AppState>,
+    file_id: String,
+    suggested_name: String,
+    version: Option<i64>,
+    reviewer_token: Option<String>,
+) -> Result<String, CommandError> {
+    let client = runtime(&state)?;
+    let target = unique_file_name(
+        &state.paths.download_root,
+        &safe_basename(Path::new(&suggested_name))?,
+    )?;
+    client
+        .download(
+            &file_id,
+            &target,
+            version,
+            reviewer_token.as_deref(),
+            CancellationToken::new(),
+        )
+        .await?;
+    let resolved = state.paths.resolve_outbound(&target)?;
+    open_with_system_app(&resolved)?;
+    Ok(target)
+}
+
 #[tauri::command]
 async fn create_share(
     state: State<'_, AppState>,
@@ -552,6 +597,7 @@ pub fn run() {
             cancel_upload,
             uploads,
             download,
+            download_and_open,
             create_share,
             revoke_share,
             list_versions,

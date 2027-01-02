@@ -60,6 +60,14 @@ export const api = {
   ): Promise<void> {
     return invoke("download", { fileId, relativeTarget, version, reviewerToken });
   },
+  downloadAndOpen(
+    fileId: string,
+    suggestedName: string,
+    version: number | null,
+    reviewerToken: string | null,
+  ): Promise<string> {
+    return invoke("download_and_open", { fileId, suggestedName, version, reviewerToken });
+  },
   createShare(fileId: string, permission: string, ttlSeconds: number | null): Promise<ShareView> {
     return invoke("create_share", { fileId, permission, ttlSeconds });
   },

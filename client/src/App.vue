@@ -42,7 +42,7 @@ const pageTitle = computed(
       shared: "共享",
       activity: "传输与活动",
       trash: "回收站",
-      preview: "ODF 预览",
+      preview: "预览 / 详情",
     })[page.value],
 );
 
@@ -52,7 +52,7 @@ const navItems: { key: PageKey; label: string; icon: string }[] = [
   { key: "shared", label: "共享", icon: "share" },
   { key: "activity", label: "传输与活动", icon: "activity" },
   { key: "trash", label: "回收站", icon: "trash" },
-  { key: "preview", label: "ODF 预览", icon: "eye" },
+  { key: "preview", label: "预览 / 详情", icon: "eye" },
 ];
 
 function badgeFor(key: PageKey): number {

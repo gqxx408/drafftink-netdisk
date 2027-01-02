@@ -146,11 +146,13 @@ MSYS_NO_PATHCONV=1 podman run -d --name netdisk-api \\
 | POST | `/api/drive/shares/{jti}/revoke` | 即时撤销，共用身份服务撤销表 |
 | GET | `/api/drive/events` | 订阅本人可见事件，支持 `since`/`limit` |
 | GET | `/api/drive/quota` | 返回本主体的真实配额快照：`quotaBytes`/`usedBytes`/`reservedBytes`/`availableBytes`/`fileCount`/`pendingUploadCount` |
+| GET | `/api/drive/search` | 全库文件名搜索（`q` 必填，`limit` 默认 50）：按主体可见性过滤，活跃文件节点子串匹配（大小写不敏感）；L3+ 文件与目录名不进结果，空查询返回空 |
 
 ## 关键取舍与已知边界
 
 1. **内容哈希复核**：multipart ETag 不作为秒传依据。上传 PUT 时把客户端计算的 SHA-256 写进 `x-amz-meta-content-sha256`，完成时 HEAD 校验大小与元数据哈希；若 Silo 目标 release 不支持该元数据，需要改为服务端按 Key 下载后计算哈希的兜底路径。
-2. **幂等**：`device_id + actor_id + change_id` 先读 Redis 快路径、再读 PG 持久层，命中回填 Redis；写入先落 PG 再更新 Redis，Redis 故障自动降级且不影响主流程。重放返回同一 `UploadIntent`。限流仍属 M3。
+2. **幂等**：`device_id + actor_id + change_id` 先读 Redis 快路径、再读 PG 持久层，命中回填 Redis；写入先落 PG 再更新 Redis，Redis 故障自动降级且不影响主流程。重放返回同一 `UploadIntent`。
+2a. **搜索**：`GET /api/drive/search` 是运行时 `ILIKE` 查询（无独立索引），通配符转义防注入；可见性与文件树一致（管理员/教务全校、其余仅本人）；按红线 L3+ 文件名与目录名不进结果。全文/内容搜索留待压测阶段评估 trigram/FTS 与 L3+ 边界。
 3. **配额**：按角色静态预算（`quota_bytes`），上传预检与 `GET /api/drive/quota` 共用同一口径——`usedBytes` 为 `drive_file.owner_id` 归属的全部文件行（含历史版本对象，秒传复用不重复计字节），`reservedBytes` 为 `pending`/`uploading` 且未过期的在途上传，`availableBytes = quotaBytes - usedBytes - reservedBytes`（饱和减法）。未完成/取消/过期的上传不占预留，秒传免增字节。真正的班级/学校三级配额与超额结算仍待实现。
 4. **版本与回收站**：应用级 `drive_file_version` 表是唯一版本口径，`FileRef.version_id` 为 `vN`；`chain_id` 稳定，节点可切到任意历史版本。上传带 `versionOf` 即续写版本链（秒传也形成版本，不重复存字节）。Silo 的 `x-amz-version-id` 仅作可选元数据 `s3VersionId` 记录，**绝不依赖** Silo 的版本/对象锁能力。回收站保留期默认 30 天（`NETDISK_TRASH_RETENTION_DAYS`），服务端每小时执行 `purge_expired_trash`：目录递归整棵子树，共享对象只递减 `ref_count`，最后一个引用释放时先删 Silo 对象（DELETE 幂等可重试）再删文件/版本/加密记录行，全程按记录自身 `school_id` 处理并写系统级审计（`node.purge.auto`）。
 5. **Silo 合规**：只走 S3 HTTP API，不改源码、不随产品分发二进制；`ObjectStore` trait 保留可替换性。
@@ -170,7 +172,7 @@ npm run tauri:build      # release 编译 + 打包（会先跑 npm run build）
 
 客户端通过 `client/.cargo/config.toml` 把 `target-dir` 指向仓库根的 `target/`，与服务端共用编译缓存；Rust 侧仍保留独立 `Cargo.lock`。
 
-设置页的「原生选择文件」会打开系统文件对话框，Rust 层把所选文件复制到应用数据目录下的 `uploads/`（同名自动加序号，不覆盖），随后仍从该目录列表选择相对路径上传；下载可用「另存为」打开系统保存对话框，但路径被限制在 `downloads/` 白名单内。断点续传状态、分片 ETag、节点缓存与离线操作队列存在 `drive.sqlite3`（rusqlite bundled + WAL）。侧栏「存储用量」通过 `GET /api/drive/quota` 展示真实占用、在途预留与可用空间，并在连接、上传、续传与取消后自动刷新。
+设置页的「原生选择文件」会打开系统文件对话框，Rust 层把所选文件复制到应用数据目录下的 `uploads/`（同名自动加序号，不覆盖），随后仍从该目录列表选择相对路径上传；下载可用「另存为」打开系统保存对话框，但路径被限制在 `downloads/` 白名单内。预览页的「下载并打开」把文件下载到 `downloads/`（同名加序号）后用系统默认程序打开——只放行白名单内路径，L3+ 解密在 Rust core 内完成，字节不经过前端 IPC。顶栏搜索框回车触发全库搜索（结果页显示命中数，清空恢复目录视图）。断点续传状态、分片 ETag、节点缓存与离线操作队列存在 `drive.sqlite3`（rusqlite bundled + WAL）。侧栏「存储用量」通过 `GET /api/drive/quota` 展示真实占用、在途预留与可用空间，并在连接、上传、续传与取消后自动刷新。
 
 ### Android A 阶段
 
@@ -223,4 +225,4 @@ stable-YYYYMMDD-N
 
 普通 push 的 CI 也会跑全平台构建，但未配置签名 secret 时只产出未签名 RPM 并给出 warning；只有 Release workflow 强制要求签名 secret。
 
-测试覆盖：对象 Key 去标识化与路径穿越拒绝、角色权限矩阵、配额溢出、真实占用与在途预留、分片计划、幂等重放与分层回退、取消语义、哈希不一致拒绝、跨租户拒绝、秒传引用、版本链列表/激活/按版本下载/秒传续版、永久删除（对象释放/共享引用保留/目录递归/保留期清理/权限拒绝）、分享撤销即时生效、限流 429/Retry-After/IP 维度/fail-open 与 fail-closed、L3+ 密钥轮换与 AAD 篡改拒绝/双人复核/禁止分享/事件脱敏、HTTP 层鉴权/错误码/主流程与版本路由。`REDIS_URL` 指向测试实例后可运行被忽略的 Redis SET NX EX 与限流原子计数集成用例。客户端测试覆盖状态机非法迁移、分片边界、冲突命名、重试白名单、SQLite 队列与 ETag 持久化、token 注入、错误码解析、L3+ 分片加密解密与路径穿越拒绝。
+测试覆盖：对象 Key 去标识化与路径穿越拒绝、角色权限矩阵、配额溢出、真实占用与在途预留、全库搜索（可见性/L3+ 排除/通配符转义/空查询）、分片计划、幂等重放与分层回退、取消语义、哈希不一致拒绝、跨租户拒绝、秒传引用、版本链列表/激活/按版本下载/秒传续版、永久删除（对象释放/共享引用保留/目录递归/保留期清理/权限拒绝）、分享撤销即时生效、限流 429/Retry-After/IP 维度/fail-open 与 fail-closed、L3+ 密钥轮换与 AAD 篡改拒绝/双人复核/禁止分享/事件脱敏、HTTP 层鉴权/错误码/主流程与版本路由。`REDIS_URL` 指向测试实例后可运行被忽略的 Redis SET NX EX 与限流原子计数集成用例。客户端测试覆盖状态机非法迁移、分片边界、冲突命名、重试白名单、SQLite 队列与 ETag 持久化、token 注入、错误码解析、L3+ 分片加密解密与路径穿越拒绝。

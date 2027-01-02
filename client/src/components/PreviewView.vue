@@ -1,14 +1,21 @@
 <script setup lang="ts">
-import { computed, ref, watch } from "vue";
+import { computed, watch } from "vue";
 import { useDriveStore } from "../stores/drive";
-import { formatSize, formatTime } from "../utils";
+import { formatSize, formatTime, iconForName } from "../utils";
 import AppIcon from "./AppIcon.vue";
 
 const store = useDriveStore();
-const activeThumb = ref(0);
-const pages = ["第 1 页 · 试卷首页", "第 2 页 · 解答题", "第 3 页 · 参考答案"];
-
 const file = computed(() => store.selectedNode?.file ?? null);
+
+function downloadAndOpen(): void {
+  if (!file.value) return;
+  void store.downloadAndOpen(
+    file.value.fileId,
+    store.selectedNode?.name ?? "download.bin",
+    null,
+    null,
+  );
+}
 
 watch(
   () => store.selectedNodeId,
@@ -22,75 +29,37 @@ watch(
 
 <template>
   <div class="toolbar">
-    <span class="page-title">ODF 预览</span>
+    <span class="page-title">预览 / 详情</span>
     <div class="breadcrumb"><span>我的文件</span><span class="sep">/</span><span>{{ store.selectedNode?.name ?? '未选择文件' }}</span></div>
     <div class="toolbar-spacer"></div>
     <button class="btn" :disabled="!file" @click="file && store.openShare(file.fileId, store.selectedNode?.name ?? '')">
       <AppIcon name="key" /> 签发卡券
     </button>
-    <button class="btn" :disabled="!file" @click="file && store.downloadWithDialog(file.fileId, store.selectedNode?.name ?? 'download.odt', null, null)">
-      <AppIcon name="download" /> 下载
+    <button class="btn" :disabled="!file" @click="file && store.downloadWithDialog(file.fileId, store.selectedNode?.name ?? 'download.bin', null, null)">
+      <AppIcon name="download" /> 另存为
     </button>
-    <button class="btn btn-primary" @click="store.pushToast('讲评生成待接入', '每题一页 · 公式走 MathML', 'warn')">
-      <AppIcon name="slides" /> 生成讲评课件
+    <button class="btn btn-primary" :disabled="!file" @click="downloadAndOpen">
+      <AppIcon name="doc" /> 下载并打开
     </button>
   </div>
 
   <div v-if="!file" class="empty-detail">请先在文件列表选择一个文件</div>
   <div v-else class="preview-layout">
-    <div class="thumb-rail">
-      <div
-        v-for="(page, index) in pages"
-        :key="page"
-        class="thumb"
-        :class="{ on: activeThumb === index }"
-        @click="activeThumb = index"
-      >
-        <div class="tt">{{ page }}</div>
-        <template v-if="index === 0">一、选择题<br>1. …<br>2. …<br><br>二、填空题<br>17. …</template>
-        <template v-else-if="index === 1">18. …<br><br>三、解答题<br>19. …<br>20. …</template>
-        <template v-else>21. …<br>22. …<br><br>参考答案</template>
-      </div>
-      <div style="font-size: 10px; color: var(--text-faint); text-align: center; margin-top: 12px; line-height: 1.6">
-        3 页<br>原型预览，不解析 content.xml
-      </div>
-    </div>
-
     <div class="paper-scroll">
-      <div class="odf-page">
-        <h1>2026 届高三第一次模拟考试 · 数学</h1>
-        <div class="doc-sub">命题：数学教研组　｜　考试时间 120 分钟　｜　满分 150 分　｜　归档版本 v{{ store.versions.length || 1 }}</div>
-        <h2>一、选择题（本大题共 12 小题，每小题 5 分）</h2>
-        <p>1. 已知集合 A = {x | x<sup>2</sup> − 3x + 2 = 0}，则 A 的元素个数为（　　）</p>
-        <div class="q-block">
-          <span class="q-no">17.</span>
-          <div class="q-body">
-            设平面波归一化函数为下列形式，其中 V 为归一化体积，ω 为频率：
-            <div class="math-block">
-              <span>f<sub><b>k</b></sub>(x) = </span>
-              <span class="frac"><span class="num">e<sup>−ikx</sup></span><span class="den"><span class="sqrt">V 2ω<sub><b>k</b></sub></span></span></span>
-              <span>,</span>
-              <span class="tag">math:math · content.xml</span>
-            </div>
-            则该表达式对应的归一化条件为（　　）
-          </div>
-        </div>
-        <h2>二、填空题</h2>
-        <div class="q-block">
-          <span class="q-no">18.</span>
-          <div class="q-body">
-            计算积分：
-            <div class="math-block">
-              <span>∫<sub>0</sub><sup>1</sup></span>
-              <span class="frac"><span class="num">1</span><span class="den">2π</span></span>
-              <span>Γ(a + ix) Γ(b + ix) dx =</span>
-              <span class="tag">math:math · content.xml</span>
-            </div>
-          </div>
-        </div>
-        <p style="text-indent: 0; color: #777; font-size: 11px; margin-top: 30px; border-top: 1px solid #ddd; padding-top: 10px">
-          这是 netdisk-ui 原型的视觉模拟。真实客户端不调用 LibreOffice 重存，避免丢失 MathML。
+      <div class="odf-page" style="text-align: center">
+        <AppIcon :name="iconForName(store.selectedNode?.name ?? '')" size="lg" />
+        <h3 style="margin: 12px 0 4px">{{ store.selectedNode?.name }}</h3>
+        <div class="doc-sub">{{ file.mime }} · {{ formatSize(file.sizeBytes) }} · 敏感级 {{ store.selectedNode?.sensitivity.toUpperCase() }}</div>
+        <p style="color: #555; font-size: 12px; line-height: 1.8; margin: 18px 0">
+          客户端不在窗口内渲染文件正文：字节只在 Rust 层解密落盘（L3+ 同样），
+          预览通过系统默认程序打开，不经过前端 IPC，也不把字节交给网页。
         </p>
+        <button class="btn btn-primary" @click="downloadAndOpen">
+          <AppIcon name="doc" /> 下载并打开
+        </button>
+        <div class="render-note" style="margin-top: 14px">
+          ODF/MathML 原生渲染与讲评课件生成随 M4 深链接入；缩略图与水印预览待服务端图像管线。
+        </div>
       </div>
     </div>
 
@@ -108,6 +77,7 @@ watch(
         <div class="kv"><span>格式</span><span>{{ file.mime }}</span></div>
         <div class="kv"><span>SHA256</span><span class="mono">{{ file.contentHash.slice(0, 12) }}…</span></div>
         <div class="kv"><span>敏感级</span><span>{{ store.selectedNode?.sensitivity.toUpperCase() }}</span></div>
+        <div class="kv"><span>对象 Key</span><span class="mono">{{ file.objectKey.slice(0, 16) }}…</span></div>
       </div>
       <div class="detail-sec">
         <h4>版本历史</h4>
