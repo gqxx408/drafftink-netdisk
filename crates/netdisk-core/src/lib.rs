@@ -271,7 +271,18 @@ where
         }
 
         let key = object_key(&actor.scope.school_id, &actor.id, &req.content_hash)?;
-        let (part_size, part_count, _) = part_plan(req.size_bytes);
+        // L3+ 采用整文件单块 AES-256-GCM 加密：客户端一次加密后作为单个 part 上传，
+        // 下载时一次解密。这样服务端 size 口径恒为明文 + 16 字节 GCM tag，
+        // 同时避免多分片复用同一 GCM nonce 的安全风险。单 part 上限 5 GiB。
+        const L3_MAX_PLAINTEXT_BYTES: u64 = 5 * 1024 * 1024 * 1024;
+        let (part_size, part_count, part_specs) = if req.sensitivity.requires_encryption() {
+            if req.size_bytes > L3_MAX_PLAINTEXT_BYTES {
+                return Err(NetError::InvalidArgument);
+            }
+            (req.size_bytes.max(1), 1, vec![(1, req.size_bytes)])
+        } else {
+            part_plan(req.size_bytes)
+        };
 
         // 秒传只在敏感级完全一致时成立：不能把明文对象当成 L3+ 复用，也不能把密文给 L1。
         let instant = self
@@ -473,8 +484,7 @@ where
             expires_at: now + Duration::seconds(self.ttl.upload_secs),
         };
         self.repo.insert_upload(&upload).await?;
-        let parts: Vec<PartRecord> = part_plan(req.size_bytes)
-            .2
+        let parts: Vec<PartRecord> = part_specs
             .into_iter()
             .map(|(part_number, size_bytes)| PartRecord {
                 upload_id: upload.id.clone(),
@@ -621,20 +631,37 @@ where
             }
         }
 
-        let head = self.objects.head_object(&upload.object_key).await?;
-        if head.size_bytes != upload.size_bytes {
-            return Err(NetError::ContentHashMismatch);
-        }
-        if let Some(actual) = head.content_hash {
-            if actual != upload.content_hash {
-                return Err(NetError::ContentHashMismatch);
-            }
-        }
+        // 真实 S3/Silo 只有在 CompleteMultipartUpload 之后才有对象可 HEAD；
+        // 内存适配器的分片 PUT 直接落对象，掩盖了这一顺序依赖。先合并再校验，
+        // 校验失败则删除刚合并的对象，避免脏字节滞留 Silo。
         let s3_upload_id = upload.s3_upload_id.clone().ok_or(NetError::Internal)?;
         let version_id = self
             .objects
             .complete_multipart(&upload.object_key, &s3_upload_id, parts)
             .await?;
+        let head = match self.objects.head_object(&upload.object_key).await {
+            Ok(head) => head,
+            Err(err) => {
+                let _ = self.objects.delete_object(&upload.object_key).await;
+                return Err(err);
+            }
+        };
+        // L3+ 密文为明文 + 16 字节 GCM tag；L1/L2 密文与明文等长。
+        let expected_object_bytes = upload.size_bytes
+            + if upload.sensitivity.requires_encryption() {
+                16
+            } else {
+                0
+            };
+        if head.size_bytes != expected_object_bytes
+            || head
+                .content_hash
+                .as_deref()
+                .is_some_and(|actual| actual != upload.content_hash)
+        {
+            let _ = self.objects.delete_object(&upload.object_key).await;
+            return Err(NetError::ContentHashMismatch);
+        }
 
         let now = Utc::now();
         // 应用级版本链：chain_id 稳定，Silo 的 x-amz-version-id 只是可选元数据。
@@ -693,6 +720,10 @@ where
             created_at: now,
         };
 
+        // 真实 PG 有 drive_node.file_id → drive_file(id) 外键：必须先落文件与版本行，再写节点。
+        // 内存适配器无外键约束，掩盖过这一顺序错误。
+        self.repo.insert_file(&file).await?;
+        self.repo.insert_version(&version_row).await?;
         if let Some(base_id) = upload.version_of.as_deref() {
             if let Some(mut existing_node) = self
                 .repo
@@ -722,8 +753,6 @@ where
             };
             self.repo.insert_node(&node).await?;
         }
-        self.repo.insert_file(&file).await?;
-        self.repo.insert_version(&version_row).await?;
         if let Some(json) = upload.encryption_json.as_deref() {
             let stored: EncryptionStored =
                 serde_json::from_str(json).map_err(|_| NetError::Internal)?;
@@ -1233,10 +1262,15 @@ where
                     .await?
                     .ok_or(NetError::NotFound)?;
                 if file.ref_count <= 1 {
+                    // 先删 Silo 字节（幂等重试安全），再删节点行解除 drive_node.file_id 外键，
+                    // 最后删文件行（同时清分享台账/版本链/加密记录）。内存仓储无外键，曾掩盖此顺序。
                     self.objects.delete_object(&file.object_key).await?;
+                    self.repo.delete_node_row(school_id, &node.id).await?;
+                    report.purged_nodes += 1;
                     self.repo.delete_file(school_id, file_id).await?;
                     report.deleted_objects += 1;
                     report.freed_bytes += file.size_bytes;
+                    return Ok(());
                 } else {
                     self.repo.decrement_ref_count(school_id, file_id).await?;
                 }

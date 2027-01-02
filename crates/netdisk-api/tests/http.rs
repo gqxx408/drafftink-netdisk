@@ -501,7 +501,7 @@ async fn version_routes_list_activate_and_download_old_version() {
     assert_eq!(nodes[0]["file"]["fileId"], v1);
 }
 
-async fn fixture_with_encryption() -> (TestRouter, Arc<TokenService>) {
+async fn fixture_with_encryption() -> (TestRouter, Arc<TokenService>, Arc<MemoryObjectStore>) {
     let id = start_id_service(vec!["drive".into()]).await;
     let (auth, caps) = fixture_core(&id).await;
     let drive_keys = Arc::new(
@@ -510,15 +510,12 @@ async fn fixture_with_encryption() -> (TestRouter, Arc<TokenService>) {
         )
         .unwrap(),
     );
+    let objects = Arc::new(MemoryObjectStore::new());
     let service = Arc::new(
-        DriveService::new(
-            Arc::new(MemoryRepo::new()),
-            Arc::new(MemoryObjectStore::new()),
-            caps,
-        )
-        .with_encryption(drive_keys),
+        DriveService::new(Arc::new(MemoryRepo::new()), objects.clone(), caps)
+            .with_encryption(drive_keys),
     );
-    (router(AppState::new(service, auth)), id.tokens)
+    (router(AppState::new(service, auth)), id.tokens, objects)
 }
 
 async fn fixture_with_limiter(limits: RateLimits) -> (TestRouter, Arc<TokenService>) {
@@ -669,7 +666,7 @@ async fn limiter_backend_failure_is_fail_open_by_default_and_fail_closed_when_se
 
 #[tokio::test]
 async fn l3_download_requires_signed_reviewer_and_share_is_forbidden() {
-    let (app, tokens) = fixture_with_encryption().await;
+    let (app, tokens, objects) = fixture_with_encryption().await;
     let auth = token(&tokens, "teacher-1", ActorRole::Teacher);
     let reviewer = token(&tokens, "reviewer-1", ActorRole::Teacher);
 
@@ -688,6 +685,8 @@ async fn l3_download_requires_signed_reviewer_and_share_is_forbidden() {
     assert_eq!(status, StatusCode::OK);
     let dek = intent["encryption"]["dekB64"].as_str().unwrap().to_owned();
     assert!(!dek.is_empty());
+    // 模拟客户端整文件 AES-256-GCM 加密后密文多出 16 字节 tag。
+    objects.override_object_size(intent["objectKey"].as_str().unwrap(), 8 + 16);
     let upload_id = intent["uploadId"].as_str().unwrap().to_owned();
     let (_, _) = call(
         &app,

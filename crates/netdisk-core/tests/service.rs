@@ -64,6 +64,27 @@ async fn finish_upload(
         .file_id
 }
 
+/// L3+ 内存模拟：真实客户端整文件 AES-256-GCM 加密后密文多出 16 字节 tag。
+async fn finish_l3_upload(
+    service: &Service,
+    objects: &MemoryObjectStore,
+    who: &Actor,
+    req: CreateUploadRequest,
+) -> String {
+    let plaintext_size = req.size_bytes;
+    let intent = service.create_upload(who, req).await.unwrap();
+    objects.override_object_size(&intent.object_key, plaintext_size + 16);
+    let etags = vec![PartEtag {
+        part_number: 1,
+        etag: "etag-1".to_owned(),
+    }];
+    service
+        .complete_upload(who, &intent.upload_id, &etags)
+        .await
+        .unwrap()
+        .file_id
+}
+
 #[tokio::test]
 async fn upload_download_and_dedup_use_file_reference_not_bytes() {
     let (service, repo, _) = fixture();
@@ -473,7 +494,7 @@ async fn l3_plus_uses_independent_keys_dual_review_and_blocks_share() {
     use drafftink_contracts::Capability;
     use netdisk_ports::{Sensitivity, ShareRequest};
 
-    let (service, _, _) = fixture();
+    let (service, _, objects) = fixture();
     let key_dir = std::env::temp_dir().join(format!("netdisk-core-l3-{}", uuid::Uuid::new_v4()));
     let keys = Arc::new(netdisk_crypto::DriveKeyRing::open(key_dir).unwrap());
     let service = service.with_encryption(keys);
@@ -486,6 +507,7 @@ async fn l3_plus_uses_independent_keys_dual_review_and_blocks_share() {
     let grant = intent.encryption.clone().expect("L3 必须返回加密授权");
     assert!(!grant.dek_b64.is_empty());
     assert!(!grant.nonce_b64.is_empty());
+    objects.override_object_size(&intent.object_key, 16 + 16);
 
     let parts = service
         .presign_parts(&owner, &intent.upload_id)
@@ -804,7 +826,7 @@ async fn purge_dir_removes_subtree_and_expired_trash_only() {
 
 #[tokio::test]
 async fn search_respects_visibility_and_hides_l3() {
-    let (service, _, _) = fixture();
+    let (service, _, objects) = fixture();
     let key_dir =
         std::env::temp_dir().join(format!("netdisk-core-search-{}", uuid::Uuid::new_v4()));
     let keys = Arc::new(netdisk_crypto::DriveKeyRing::open(key_dir).unwrap());
@@ -831,7 +853,7 @@ async fn search_respects_visibility_and_hides_l3() {
     // L3+ 不进搜索结果。
     let mut l3 = request("grade-report.pdf", &hash('9'), 16, "change-3");
     l3.sensitivity = netdisk_ports::Sensitivity::L3;
-    finish_upload(&service, &teacher1, l3, 1).await;
+    finish_l3_upload(&service, &objects, &teacher1, l3).await;
     // 名称含 % 的文件验证通配符转义。
     finish_upload(
         &service,

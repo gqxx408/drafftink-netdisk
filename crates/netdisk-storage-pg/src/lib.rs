@@ -86,24 +86,28 @@ fn upload_status_str(status: UploadStatus) -> &'static str {
 }
 
 fn file_from_row(row: &sqlx::postgres::PgRow) -> NetResult<FileRecord> {
+    fn decode<'a, T: sqlx::Decode<'a, sqlx::Postgres> + sqlx::Type<sqlx::Postgres>>(
+        row: &'a sqlx::postgres::PgRow,
+        column: &str,
+    ) -> NetResult<T> {
+        row.try_get(column).map_err(|err| {
+            tracing::debug!(error = %err, column, "PG drive_file 字段解码失败");
+            NetError::Storage
+        })
+    }
     Ok(FileRecord {
-        id: row.try_get("id").map_err(|_| NetError::Storage)?,
-        school_id: row.try_get("school_id").map_err(|_| NetError::Storage)?,
-        content_hash: row.try_get("content_hash").map_err(|_| NetError::Storage)?,
-        object_key: row.try_get("object_key").map_err(|_| NetError::Storage)?,
-        size_bytes: row
-            .try_get::<i64, _>("size_bytes")
-            .map_err(|_| NetError::Storage)? as u64,
-        mime: row.try_get("mime").map_err(|_| NetError::Storage)?,
-        version_id: row.try_get("version_id").map_err(|_| NetError::Storage)?,
-        sensitivity: parse_sensitivity(
-            &row.try_get::<String, _>("sensitivity")
-                .map_err(|_| NetError::Storage)?,
-        )?,
-        ref_count: row.try_get("ref_count").map_err(|_| NetError::Storage)?,
-        owner_id: row.try_get("owner_id").map_err(|_| NetError::Storage)?,
-        created_by: row.try_get("created_by").map_err(|_| NetError::Storage)?,
-        created_at: row.try_get("created_at").map_err(|_| NetError::Storage)?,
+        id: decode(row, "id")?,
+        school_id: decode(row, "school_id")?,
+        content_hash: decode(row, "content_hash")?,
+        object_key: decode(row, "object_key")?,
+        size_bytes: decode::<i64>(row, "size_bytes")? as u64,
+        mime: decode(row, "mime")?,
+        version_id: decode(row, "version_id")?,
+        sensitivity: parse_sensitivity(&decode::<String>(row, "sensitivity")?)?,
+        ref_count: decode::<i32>(row, "ref_count")? as i64,
+        owner_id: decode(row, "owner_id")?,
+        created_by: decode(row, "created_by")?,
+        created_at: decode(row, "created_at")?,
     })
 }
 
@@ -245,7 +249,10 @@ impl DriveRepo for PgRepo {
         .bind(file.created_at)
         .execute(&self.pool)
         .await
-        .map_err(|_| NetError::Storage)?;
+        .map_err(|err| {
+            tracing::debug!(error = %err, "PG insert_file 失败");
+            NetError::Storage
+        })?;
         Ok(())
     }
 
@@ -577,8 +584,17 @@ impl DriveRepo for PgRepo {
     }
 
     async fn delete_file(&self, school_id: &str, file_id: &str) -> NetResult<()> {
-        // 版本链与加密记录随文件行一起消失；对象字节由调用方在删行前先行删除。
+        // 分享台账、版本链与加密记录随文件行一起消失；对象字节由调用方在删行前先行删除。
         let mut tx = self.pool.begin().await.map_err(|_| NetError::Storage)?;
+        sqlx::query("DELETE FROM drive_share WHERE school_id=$1 AND file_id=$2")
+            .bind(school_id)
+            .bind(file_id)
+            .execute(&mut *tx)
+            .await
+            .map_err(|err| {
+                tracing::debug!(error = %err, "PG delete_file 删除 drive_share 失败");
+                NetError::Storage
+            })?;
         sqlx::query("DELETE FROM drive_file_version WHERE school_id=$1 AND file_id=$2")
             .bind(school_id)
             .bind(file_id)

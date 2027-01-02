@@ -28,6 +28,11 @@ hex.workspace = true
 [dev-dependencies]
 netdisk-storage-memory.workspace = true
 drafftink-id.workspace = true
+drafftink-id-client.workspace = true
 tower.workspace = true
 uuid.workspace = true
 tokio = { workspace = true, features = ["net"] }
+reqwest.workspace = true
+aes-gcm.workspace = true
+base64.workspace = true
+urlencoding.workspace = true

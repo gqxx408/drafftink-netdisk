@@ -174,15 +174,15 @@ NETDISK_PUBLIC_HOST=drive.example.edu \
 
 ## 关键取舍与已知边界
 
-1. **内容哈希复核**：multipart ETag 不作为秒传依据。上传 PUT 时把客户端计算的 SHA-256 写进 `x-amz-meta-content-sha256`，完成时 HEAD 校验大小与元数据哈希；若 Silo 目标 release 不支持该元数据，需要改为服务端按 Key 下载后计算哈希的兜底路径。
+1. **内容哈希复核**：multipart ETag 不作为秒传依据。上传 PUT 时把客户端计算的 SHA-256 写进 `x-amz-meta-content-sha256`，完成时**先 `CompleteMultipartUpload` 再 HEAD** 校验大小与元数据哈希（真实 Silo 在合并前 HEAD 会返回 404，且 CompleteMultipartUpload 可能以 200 响应体返回 `<Error>`，两者都已处理）；校验失败立即删除对象避免孤儿，Silo 404 映射为 `NetError::NotFound`。若 Silo 目标 release 不支持该元数据，需要改为服务端按 Key 下载后计算哈希的兜底路径。
 2. **幂等**：`device_id + actor_id + change_id` 先读 Redis 快路径、再读 PG 持久层，命中回填 Redis；写入先落 PG 再更新 Redis，Redis 故障自动降级且不影响主流程。重放返回同一 `UploadIntent`。
 2a. **搜索**：`GET /api/drive/search` 是运行时 `ILIKE` 查询（无独立索引），通配符转义防注入；可见性与文件树一致（管理员/教务全校、其余仅本人）；按红线 L3+ 文件名与目录名不进结果。全文/内容搜索留待压测阶段评估 trigram/FTS 与 L3+ 边界。
 3. **配额**：按角色静态预算（`quota_bytes`），上传预检与 `GET /api/drive/quota` 共用同一口径——`usedBytes` 为 `drive_file.owner_id` 归属的全部文件行（含历史版本对象，秒传复用不重复计字节），`reservedBytes` 为 `pending`/`uploading` 且未过期的在途上传，`availableBytes = quotaBytes - usedBytes - reservedBytes`（饱和减法）。未完成/取消/过期的上传不占预留，秒传免增字节。真正的班级/学校三级配额与超额结算仍待实现。
-4. **版本与回收站**：应用级 `drive_file_version` 表是唯一版本口径，`FileRef.version_id` 为 `vN`；`chain_id` 稳定，节点可切到任意历史版本。上传带 `versionOf` 即续写版本链（秒传也形成版本，不重复存字节）。Silo 的 `x-amz-version-id` 仅作可选元数据 `s3VersionId` 记录，**绝不依赖** Silo 的版本/对象锁能力。回收站保留期默认 30 天（`NETDISK_TRASH_RETENTION_DAYS`），服务端每小时执行 `purge_expired_trash`：目录递归整棵子树，共享对象只递减 `ref_count`，最后一个引用释放时先删 Silo 对象（DELETE 幂等可重试）再删文件/版本/加密记录行，全程按记录自身 `school_id` 处理并写系统级审计（`node.purge.auto`）。
+4. **版本与回收站**：应用级 `drive_file_version` 表是唯一版本口径，`FileRef.version_id` 为 `vN`；`chain_id` 稳定，节点可切到任意历史版本。上传带 `versionOf` 即续写版本链（秒传也形成版本，不重复存字节）。Silo 的 `x-amz-version-id` 仅作可选元数据 `s3VersionId` 记录，**绝不依赖** Silo 的版本/对象锁能力。回收站保留期默认 30 天（`NETDISK_TRASH_RETENTION_DAYS`），服务端每小时执行 `purge_expired_trash`：目录递归整棵子树，共享对象只递减 `ref_count`，最后一个引用释放时先删 Silo 对象（DELETE 幂等可重试）再删节点行、最后事务删除 `drive_share`/版本/加密/文件行（真实 PG 存在 `drive_node.file_id → drive_file(id)` 与 `drive_share.file_id → drive_file(id)` 外键，写入时亦须先落 `drive_file` 与 `drive_file_version` 再插 `drive_node`），全程按记录自身 `school_id` 处理并写系统级审计（`node.purge.auto`）。
 5. **Silo 合规**：只走 S3 HTTP API，不改源码、不随产品分发二进制；`ObjectStore` trait 保留可替换性。
 6. **身份**：已跟随 `drafftink-id` 切到 RS256/JWKS，与 id 共享密钥环目录并校验 `aud=drive`。上游 LDAP/OIDC/企微的**端口与映射层已就位**（`netdisk-ports/src/identity.rs`）：`UpstreamProvider` trait + `UpstreamIdentity` DTO + `IdentityMappingConfig` 默认拒绝映射（组规则优先于邮箱域，本地 actor id 加 provider 前缀，不信任上游 school_hint），5 个映射测试覆盖拒绝/优先级/撞号。真实 LDAP/OIDC/企微 provider 实现与 token 兑换端点未接（需外部服务配置），当前本地 JWT 仍只由 `drafftink-id` 签发。
 7. **限流**：axum 中间件按 `主体 + 客户端 IP` 双维度计数，任一超限返回 `E_DRIVE_RATE_LIMITED` / 429 与 `Retry-After`；上传/下载/分享/节点操作分档。验签失败的 token 按 SHA-256 摘要做匿名维度计数，绝不把 token 明文写进 Redis key。Redis 故障默认放行，开启 `NETDISK_RATE_FAIL_CLOSED=1` 时则拒绝启动/请求。健康检查不限流。
-8. **L3+ 加密**：KEK 存于独立 `NETDISK_KEY_DIR`（0600，可轮换，旧密钥保留解封在途文件），与 `ID_KEY_DIR`/Silo 凭据隔离；每文件随机 DEK，AES-256-GCM，AAD 绑定 `school_id + owner_id + content_hash`。PostgreSQL 只存封装态 `wrappedJson`、keyId 与内容 nonce，明文 DEK 只出现在授权响应且 `Debug` 脱敏。grant 自带 `aad` 字段，客户端 core 必须先用它加密字节再 PUT 到预签名 URL（已实现）；秒传复用原 DEK，不重新生成。L3+ 禁止分享卡券；下载必须有同校、不同主体且具备相应角色的复核人签名 token，审计动作串包含复核人 ID；L4 只允许校级/资产角色上传，复核收紧到教务/校管。事件正文不含敏感级、文件名或 DEK。
+8. **L3+ 加密**：KEK 存于独立 `NETDISK_KEY_DIR`（0600，可轮换，旧密钥保留解封在途文件），与 `ID_KEY_DIR`/Silo 凭据隔离；每文件随机 DEK，AES-256-GCM，AAD 绑定 `school_id + owner_id + content_hash`。PostgreSQL 只存封装态 `wrappedJson`、keyId 与内容 nonce，明文 DEK 只出现在授权响应且 `Debug` 脱敏。grant 自带 `aad` 字段，客户端 core 必须先用它加密字节再 PUT 到预签名 URL（已实现）；秒传复用原 DEK，不重新生成。**L3+ 采用整文件单块 AES-256-GCM 加密**（明文上限 5 GiB，服务端只下发 1 个 part，客户端一次加密后上传、下载时一次解密），服务端校验 Silo 对象大小为 `明文 + 16` 字节 GCM tag；避免多分片复用同一 GCM nonce 的安全风险。L3+ 禁止分享卡券；下载必须有同校、不同主体且具备相应角色的复核人签名 token，审计动作串包含复核人 ID；L4 只允许校级/资产角色上传，复核收紧到教务/校管。事件正文不含敏感级、文件名或 DEK。
 9. **客户端**：前端只发 invoke，不持有 Silo 凭据、不读原始字节、不保存长期 token（仅在设置页写入一次，之后只存 Rust 层）。Tauri bridge 的路径白名单只允许应用数据目录下的 uploads/downloads，拒绝绝对路径与 `..`；大文件分片直连 Silo，字节不经过 IPC。L3+ 解密在 Rust core 内完成后再落盘。
 
 ## 客户端运行
@@ -216,9 +216,19 @@ Android A 阶段不含前台服务、分享卡券 UI、版本面板与 ODF 原�
 # 服务端
 cargo fmt --all
 cargo clippy --workspace --all-targets --release -- -D warnings
-cargo test --workspace --release          # 全部通过，2 ignored（需真实 Redis）
+cargo test --workspace --release          # 全部通过；ignored 用例需真实外部服务，见下
 cargo build --workspace --release
 
+# 真实栈端到端（默认 ignored，CI 不依赖外部服务）
+./deploy/e2e/run-e2e.sh
+```
+
+`deploy/e2e/run-e2e.sh` 从 `.env` 推导 `E2E_*`（PG、Silo、Redis）并执行：
+- `netdisk-storage-redis` 的真实 Redis `SET NX EX` 幂等与 Lua 限流原子计数；
+- `netdisk-api --test e2e`：真实 PostgreSQL + Silo(S3) + Redis + 独立 HTTP `drafftink-id` 的 3 个用例——9 MiB 多分片预签名直传/逐字节下载/秒传/版本链/真实配额/搜索与跨校隔离/ID 卡券签发与撤销/回收站恢复与永久删除/事件脱敏、Redis 幂等重放与限流 429+Retry-After、L3+ 整文件 AES-256-GCM 加密上传与双人复核下载解密及禁止分享。
+- 也可手工指定 `E2E_DATABASE_URL`、`E2E_REDIS_URL`、`E2E_SILO_ENDPOINT_HOST`、`E2E_SILO_BUCKET`、`E2E_SILO_ACCESS_KEY`、`E2E_SILO_SECRET_KEY` 后运行 `cargo test -p netdisk-api --test e2e --release -- --ignored --nocapture`。
+
+```bash
 # 客户端（独立 workspace）
 cd client
 cargo fmt --all
@@ -249,4 +259,4 @@ stable-YYYYMMDD-N
 
 普通 push 的 CI 也会跑全平台构建，但未配置签名 secret 时只产出未签名 RPM 并给出 warning；只有 Release workflow 强制要求签名 secret。
 
-测试覆盖：对象 Key 去标识化与路径穿越拒绝、角色权限矩阵、配额溢出、真实占用与在途预留、全库搜索（可见性/L3+ 排除/通配符转义/空查询）、分片计划、幂等重放与分层回退、取消语义、哈希不一致拒绝、跨租户拒绝、秒传引用、版本链列表/激活/按版本下载/秒传续版、永久删除（对象释放/共享引用保留/目录递归/保留期清理/权限拒绝）、分享撤销即时生效、限流 429/Retry-After/IP 维度/fail-open 与 fail-closed、L3+ 密钥轮换与 AAD 篡改拒绝/双人复核/禁止分享/事件脱敏、HTTP 层鉴权/错误码/主流程与版本路由、生产配置守卫（占位凭据/公网明文预签名端点/无密码远程 Redis/fail-closed 依赖）。`REDIS_URL` 指向测试实例后可运行被忽略的 Redis SET NX EX 与限流原子计数集成用例。客户端测试覆盖状态机非法迁移、分片边界、冲突命名、重试白名单、SQLite 队列与 ETag 持久化、token 注入、错误码解析、L3+ 分片加密解密与路径穿越拒绝。
+测试覆盖：对象 Key 去标识化与路径穿越拒绝、角色权限矩阵、配额溢出、真实占用与在途预留、全库搜索（可见性/L3+ 排除/通配符转义/空查询）、分片计划、幂等重放与分层回退、取消语义、哈希不一致拒绝、跨租户拒绝、秒传引用、版本链列表/激活/按版本下载/秒传续版、永久删除（对象释放/共享引用保留/目录递归/保留期清理/权限拒绝）、分享撤销即时生效、限流 429/Retry-After/IP 维度/fail-open 与 fail-closed、L3+ 密钥轮换与 AAD 篡改拒绝/双人复核/禁止分享/事件脱敏、HTTP 层鉴权/错误码/主流程与版本路由、生产配置守卫（占位凭据/公网明文预签名端点/无密码远程 Redis/fail-closed 依赖）。`REDIS_URL` 指向测试实例后可运行被忽略的 Redis SET NX EX 与限流原子计数集成用例；真实 PG/Silo/Redis + 独立 HTTP `drafftink-id` 的端到端用例见 `deploy/e2e/run-e2e.sh`，专门覆盖内存在线适配器无法暴露的真实约束（真实 Silo multipart 合并顺序与 `<Error>` 响应、PG 外键写入/删除顺序、`INT4` 解码、L3+ 16 字节 GCM tag 与单块加密口径）。客户端测试覆盖状态机非法迁移、分片边界、冲突命名、重试白名单、SQLite 队列与 ETag 持久化、token 注入、错误码解析、L3+ 加密解密与路径穿越拒绝。

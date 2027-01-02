@@ -1198,8 +1198,10 @@ dependencies = [
 name = "netdisk-api"
 version = "0.1.0"
 dependencies = [
+ "aes-gcm",
  "async-trait",
  "axum",
+ "base64 0.22.1",
  "chrono",
  "drafftink-contracts",
  "drafftink-id",
@@ -1212,6 +1214,7 @@ dependencies = [
  "netdisk-storage-pg",
  "netdisk-storage-redis",
  "netdisk-storage-s3",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2",
@@ -1219,6 +1222,7 @@ dependencies = [
  "tower",
  "tracing",
  "tracing-subscriber",
+ "urlencoding",
  "uuid",
 ]
 
@@ -1295,6 +1299,7 @@ dependencies = [
  "netdisk-ports",
  "serde_json",
  "sqlx",
+ "tracing",
 ]
 
 [[package]]

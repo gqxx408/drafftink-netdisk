@@ -67,7 +67,7 @@ impl S3ObjectStore {
         );
         let mut request = self
             .client
-            .request(method, &url)
+            .request(method.clone(), &url)
             .header(header::AUTHORIZATION, authorization)
             .header("x-amz-date", amz_date)
             .header("x-amz-content-sha256", payload_hash);
@@ -79,8 +79,15 @@ impl S3ObjectStore {
         }
         let response = request.send().await.map_err(|_| NetError::Storage)?;
         if !response.status().is_success() {
-            // 不回传 Silo 响应正文，避免泄露内部实现或凭据线索。
-            return Err(NetError::Storage);
+            // 错误正文不回传给客户端，避免泄露内部实现或凭据线索；仅在 debug 日志中排障可见。
+            let status = response.status();
+            let body = response.text().await.unwrap_or_default();
+            tracing::debug!(%status, method = %method, key = %key, %body, "Silo 请求失败");
+            return Err(if status == reqwest::StatusCode::NOT_FOUND {
+                NetError::NotFound
+            } else {
+                NetError::Storage
+            });
         }
         Ok(response)
     }
@@ -180,10 +187,16 @@ impl ObjectStore for S3ObjectStore {
             .get("x-amz-version-id")
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned);
+        let text = response.text().await.map_err(|_| NetError::Storage)?;
+        // S3 兼容实现可能在 200 响应体里返回 <Error>，不能只看 HTTP 状态码。
+        if text.contains("<Error>") {
+            tracing::debug!(body = %text, "Silo CompleteMultipartUpload 返回错误");
+            return Err(NetError::Storage);
+        }
+        tracing::debug!(key = %object_key, body = %text, "Silo CompleteMultipartUpload 完成");
         if version.is_some() {
             return Ok(version);
         }
-        let text = response.text().await.map_err(|_| NetError::Storage)?;
         Ok(extract_xml_tag(&text, "ETag").map(|s| strip_quotes(s).to_owned()))
     }
 
@@ -215,7 +228,11 @@ impl ObjectStore for S3ObjectStore {
             .get(header::CONTENT_LENGTH)
             .and_then(|v| v.to_str().ok())
             .and_then(|v| v.parse::<u64>().ok())
-            .ok_or(NetError::Storage)?;
+            .ok_or_else(|| {
+                tracing::debug!(key = %object_key, headers = ?response.headers(), "Silo HEAD 缺少 Content-Length");
+                NetError::Storage
+            })?;
+        tracing::debug!(key = %object_key, size_bytes, hash = ?response.headers().get("x-amz-meta-content-sha256"), "Silo HEAD 成功");
         Ok(ObjectHead {
             size_bytes,
             content_hash: response

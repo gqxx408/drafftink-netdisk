@@ -615,6 +615,18 @@ impl MemoryObjectStore {
             .contains_key(object_key)
     }
 
+    /// 测试用：模拟 L3+ 客户端加密后密文比明文多出 16 字节 GCM tag。
+    pub fn override_object_size(&self, object_key: &str, size_bytes: u64) {
+        if let Some(obj) = self
+            .objects
+            .lock()
+            .expect("mutex poisoned")
+            .get_mut(object_key)
+        {
+            obj.size_bytes = size_bytes;
+        }
+    }
+
     pub fn override_object_hash(&self, object_key: &str, hash: &str) {
         if let Some(obj) = self
             .objects
