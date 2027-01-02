@@ -23,6 +23,9 @@ export const api = {
   cachedNodes(parentId: string | null, includeDeleted: boolean): Promise<NodeView[]> {
     return invoke("cached_nodes", { parentId, includeDeleted });
   },
+  searchNodes(query: string, limit: number): Promise<NodeView[]> {
+    return invoke("search_nodes", { query, limit });
+  },
   listLocalFiles(): Promise<string[]> {
     return invoke("list_local_files");
   },

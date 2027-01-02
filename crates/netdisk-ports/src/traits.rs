@@ -99,6 +99,14 @@ pub trait DriveRepo: Send + Sync {
         cutoff: DateTime<Utc>,
         limit: i64,
     ) -> NetResult<Vec<NodeRecord>>;
+    /// 全库名称搜索：活跃节点、按主体可见性过滤；大小写不敏感子串匹配。
+    async fn search_nodes(
+        &self,
+        school_id: &str,
+        owner_id: Option<&str>,
+        query: &str,
+        limit: i64,
+    ) -> NetResult<Vec<NodeRecord>>;
 
     async fn insert_upload(&self, upload: &UploadRecord) -> NetResult<()>;
     async fn get_upload(&self, upload_id: &str) -> NetResult<Option<UploadRecord>>;

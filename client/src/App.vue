@@ -164,7 +164,12 @@ onBeforeUnmount(() => {
     </div>
     <div class="global-search">
       <AppIcon name="search" />
-      <input v-model="store.search" placeholder="搜索当前目录中的文件…" autocomplete="off" />
+      <input
+        v-model="store.search"
+        placeholder="搜索全库文件，回车执行…"
+        autocomplete="off"
+        @keyup.enter="store.runGlobalSearch()"
+      />
     </div>
     <div class="header-actions">
       <button class="icon-btn" title="上传" @click="store.pickAndUpload()"><AppIcon name="upload" size="lg" /></button>

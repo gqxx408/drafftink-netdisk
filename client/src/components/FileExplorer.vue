@@ -11,7 +11,8 @@ const store = useDriveStore();
 const openContextMenu = inject(openContextMenuKey, () => undefined);
 const dragOver = ref(false);
 
-const rows = computed(() => store.filteredNodes);
+const rows = computed(() => store.searchResults ?? store.filteredNodes);
+const searching = computed(() => store.searchResults !== null);
 
 function isSelected(id: string): boolean {
   return store.selectedIds.includes(id);
@@ -44,7 +45,12 @@ function openPreview(node: NodeView): void {
 <template>
   <div class="toolbar">
     <span class="page-title">我的文件</span>
-    <div class="breadcrumb"><a href="#" @click.prevent="store.search = ''">我的文件</a></div>
+    <div class="breadcrumb">
+      <a v-if="searching" href="#" @click.prevent="store.clearSearch()">
+        搜索「{{ store.search }}」· {{ rows.length }} 条结果 · 清除
+      </a>
+      <a v-else href="#" @click.prevent="store.clearSearch()">我的文件</a>
+    </div>
     <div class="toolbar-spacer"></div>
     <div class="seg">
       <button :class="{ on: store.viewMode === 'list' }" title="列表视图" @click="store.viewMode = 'list'">

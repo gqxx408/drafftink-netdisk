@@ -1,4 +1,4 @@
-import { computed, ref } from "vue";
+import { computed, ref, watch } from "vue";
 import { defineStore } from "pinia";
 import { api, listenProgress, normalizeError } from "../api";
 import { formatSize } from "../utils";
@@ -28,6 +28,7 @@ let toastSeq = 0;
 export const useDriveStore = defineStore("drive", () => {
   const configured = ref(false);
   const nodes = ref<NodeView[]>([]);
+  const searchResults = ref<NodeView[] | null>(null);
   const uploads = ref<UploadTask[]>([]);
   const localFiles = ref<string[]>([]);
   const versions = ref<FileVersion[]>([]);
@@ -121,6 +122,29 @@ export const useDriveStore = defineStore("drive", () => {
       notifyError(err);
     }
   }
+
+  /** 全库搜索：回车触发；结果非空时文件页切换为搜索结果视图。 */
+  async function runGlobalSearch(): Promise<void> {
+    const query = search.value.trim();
+    if (!query) {
+      searchResults.value = null;
+      return;
+    }
+    try {
+      searchResults.value = await api.searchNodes(query, 50);
+    } catch (err) {
+      notifyError(err);
+    }
+  }
+
+  function clearSearch(): void {
+    search.value = "";
+    searchResults.value = null;
+  }
+
+  watch(search, (value) => {
+    if (!value.trim()) searchResults.value = null;
+  });
 
   async function refreshCached(parentId: string | null = null): Promise<void> {
     try {
@@ -401,6 +425,7 @@ export const useDriveStore = defineStore("drive", () => {
   return {
     configured,
     nodes,
+    searchResults,
     activeNodes,
     deletedNodes,
     filteredNodes,
@@ -429,6 +454,8 @@ export const useDriveStore = defineStore("drive", () => {
     dismissToast,
     configure,
     refresh,
+    runGlobalSearch,
+    clearSearch,
     refreshCached,
     refreshUploads,
     refreshLocalFiles,

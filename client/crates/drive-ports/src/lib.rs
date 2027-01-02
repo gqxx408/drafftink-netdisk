@@ -360,6 +360,7 @@ pub trait Transport: Send + Sync {
         parent_id: Option<&str>,
         include_deleted: bool,
     ) -> DriveResult<Vec<NodeView>>;
+    async fn search_nodes(&self, query: &str, limit: i64) -> DriveResult<Vec<NodeView>>;
     async fn mutate_node(&self, node_id: &str, mutation: &NodeMutation) -> DriveResult<NodeView>;
     async fn delete_node(&self, node_id: &str) -> DriveResult<()>;
     async fn restore_node(&self, node_id: &str) -> DriveResult<()>;

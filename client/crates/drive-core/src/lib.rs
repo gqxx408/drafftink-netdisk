@@ -515,6 +515,10 @@ where
         self.transport.purge_node(node_id).await
     }
 
+    pub async fn search_nodes(&self, query: &str, limit: i64) -> DriveResult<Vec<NodeView>> {
+        self.transport.search_nodes(query, limit).await
+    }
+
     pub async fn pending_ops(&self) -> DriveResult<Vec<PendingOp>> {
         self.repo.list_ops().await
     }
@@ -809,6 +813,9 @@ mod tests {
         }
         async fn purge_node(&self, _node: &str) -> DriveResult<drive_ports::PurgeStats> {
             Err(DriveError::invalid("not used"))
+        }
+        async fn search_nodes(&self, _query: &str, _limit: i64) -> DriveResult<Vec<NodeView>> {
+            Ok(vec![])
         }
         async fn activate_version(&self, _f: &str, _v: i64) -> DriveResult<FileRef> {
             Err(DriveError::invalid("not used"))

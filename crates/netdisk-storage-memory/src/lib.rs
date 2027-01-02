@@ -383,6 +383,34 @@ impl DriveRepo for MemoryRepo {
         Ok(nodes)
     }
 
+    async fn search_nodes(
+        &self,
+        school_id: &str,
+        owner_id: Option<&str>,
+        query: &str,
+        limit: i64,
+    ) -> NetResult<Vec<NodeRecord>> {
+        // 行为对齐 PG 的 ILIKE：大小写不敏感的子串匹配。
+        let needle = query.to_lowercase();
+        let mut nodes: Vec<NodeRecord> = self
+            .state
+            .lock()
+            .expect("mutex poisoned")
+            .nodes
+            .values()
+            .filter(|n| {
+                n.school_id == school_id
+                    && n.deleted_at.is_none()
+                    && owner_id.is_none_or(|id| n.owner_id == id)
+                    && n.name.to_lowercase().contains(&needle)
+            })
+            .cloned()
+            .collect();
+        nodes.sort_by_key(|a| (a.updated_at, a.id.clone()));
+        nodes.truncate(limit.max(0) as usize);
+        Ok(nodes)
+    }
+
     async fn insert_upload(&self, upload: &UploadRecord) -> NetResult<()> {
         self.state
             .lock()

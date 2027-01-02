@@ -801,3 +801,95 @@ async fn purge_dir_removes_subtree_and_expired_trash_only() {
         .await
         .unwrap();
 }
+
+#[tokio::test]
+async fn search_respects_visibility_and_hides_l3() {
+    let (service, _, _) = fixture();
+    let key_dir =
+        std::env::temp_dir().join(format!("netdisk-core-search-{}", uuid::Uuid::new_v4()));
+    let keys = Arc::new(netdisk_crypto::DriveKeyRing::open(key_dir).unwrap());
+    let service = service.with_encryption(keys);
+
+    let teacher1 = actor(ActorRole::Teacher, "teacher-1", "school-1");
+    let teacher2 = actor(ActorRole::Teacher, "teacher-2", "school-1");
+    let student = actor(ActorRole::Student, "student-1", "school-1");
+
+    finish_upload(
+        &service,
+        &teacher1,
+        request("math-notes.pdf", &hash('a'), 100, "change-1"),
+        1,
+    )
+    .await;
+    finish_upload(
+        &service,
+        &teacher2,
+        request("english-essay.pdf", &hash('b'), 100, "change-2"),
+        1,
+    )
+    .await;
+    // L3+ 不进搜索结果。
+    let mut l3 = request("grade-report.pdf", &hash('9'), 16, "change-3");
+    l3.sensitivity = netdisk_ports::Sensitivity::L3;
+    finish_upload(&service, &teacher1, l3, 1).await;
+    // 名称含 % 的文件验证通配符转义。
+    finish_upload(
+        &service,
+        &teacher1,
+        request("50%off.pdf", &hash('c'), 50, "change-4"),
+        1,
+    )
+    .await;
+
+    // 空查询返回空，不倒出全库。
+    assert!(service
+        .search_nodes(&teacher1, "", 50)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(service
+        .search_nodes(&teacher1, "   ", 50)
+        .await
+        .unwrap()
+        .is_empty());
+
+    // 自己的 L1 文件可搜到，大小写不敏感；L3 被排除。
+    let hits = service.search_nodes(&teacher1, "pdf", 50).await.unwrap();
+    let mut names: Vec<&str> = hits.iter().map(|n| n.name.as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(names, vec!["50%off.pdf", "math-notes.pdf"]);
+
+    let hits = service.search_nodes(&teacher1, "MATH", 50).await.unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].name, "math-notes.pdf");
+
+    // 通配符不注入：% 作为字面量匹配。
+    let hits = service.search_nodes(&teacher1, "%", 50).await.unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].name, "50%off.pdf");
+
+    // 他人文件不可见；目录名不参与。
+    assert!(service
+        .search_nodes(&teacher1, "english", 50)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(service
+        .search_nodes(&student, "pdf", 50)
+        .await
+        .unwrap()
+        .is_empty());
+
+    // 回收站中的文件不返回。
+    let nodes = service
+        .list_nodes(&teacher1, None, false, 50, 0)
+        .await
+        .unwrap();
+    let target = nodes.iter().find(|n| n.name == "math-notes.pdf").unwrap();
+    service.delete_node(&teacher1, &target.id).await.unwrap();
+    assert!(service
+        .search_nodes(&teacher1, "math-notes", 50)
+        .await
+        .unwrap()
+        .is_empty());
+}

@@ -906,3 +906,68 @@ async fn purge_route_requires_auth_and_frees_quota() {
     assert_eq!(status, StatusCode::NOT_FOUND);
     assert_eq!(body["code"], "E_DRIVE_NOT_FOUND");
 }
+
+#[tokio::test]
+async fn search_route_requires_auth_and_respects_visibility() {
+    let (app, tokens) = fixture().await;
+    let auth = token(&tokens, "teacher-1", ActorRole::Teacher);
+    let other = token(&tokens, "teacher-2", ActorRole::Teacher);
+    let hash = "d".repeat(64);
+
+    let (status, _) = call(&app, Method::GET, "/api/drive/search?q=x", None, None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    let (status, intent) = call(
+        &app,
+        Method::POST,
+        "/api/drive/uploads",
+        Some(&auth),
+        Some(json!({
+            "name": "unit1.pdf", "sizeBytes": 16, "mime": "application/pdf",
+            "contentHash": hash, "deviceId": "device-1", "changeId": "change-search"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let upload_id = intent["uploadId"].as_str().unwrap();
+    let (status, _) = call(
+        &app,
+        Method::POST,
+        &format!("/api/drive/uploads/{upload_id}/complete"),
+        Some(&auth),
+        Some(json!({ "parts": [{ "partNumber": 1, "etag": "etag-1" }] })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // 本人可搜到。
+    let (status, hits) = call(
+        &app,
+        Method::GET,
+        "/api/drive/search?q=UNIT",
+        Some(&auth),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let hits = hits.as_array().unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0]["name"], "unit1.pdf");
+
+    // 空查询返回空，不倒出全库。
+    let (status, hits) = call(&app, Method::GET, "/api/drive/search?q=", Some(&auth), None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(hits.as_array().unwrap().len(), 0);
+
+    // 他人不可见。
+    let (status, hits) = call(
+        &app,
+        Method::GET,
+        "/api/drive/search?q=unit1",
+        Some(&other),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(hits.as_array().unwrap().len(), 0);
+}

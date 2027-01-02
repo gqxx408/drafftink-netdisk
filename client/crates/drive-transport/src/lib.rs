@@ -209,6 +209,16 @@ impl Transport for HttpTransport {
         self.json(Method::GET, url, None, None).await
     }
 
+    async fn search_nodes(&self, query: &str, limit: i64) -> DriveResult<Vec<NodeView>> {
+        let mut url = self.endpoint("api/drive/search")?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            pairs.append_pair("q", query);
+            pairs.append_pair("limit", &limit.to_string());
+        }
+        self.json(Method::GET, url, None, None).await
+    }
+
     async fn mutate_node(&self, node_id: &str, mutation: &NodeMutation) -> DriveResult<NodeView> {
         self.json(
             Method::POST,

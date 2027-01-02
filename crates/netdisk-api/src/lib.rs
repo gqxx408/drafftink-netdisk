@@ -358,7 +358,8 @@ where
         .route("/api/drive/shares", post(create_share))
         .route("/api/drive/shares/{jti}/revoke", post(revoke_share))
         .route("/api/drive/events", get(events))
-        .route("/api/drive/quota", get(quota));
+        .route("/api/drive/quota", get(quota))
+        .route("/api/drive/search", get(search_nodes));
     if include_health {
         r = r.route("/health", get(health));
     }
@@ -796,6 +797,33 @@ where
         state
             .service
             .purge_node(&actor, &node_id)
+            .await
+            .map_err(ApiError)?,
+    ))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SearchQuery {
+    q: String,
+    limit: Option<i64>,
+}
+
+async fn search_nodes<R, O, C>(
+    State(state): State<AppState<R, O, C>>,
+    headers: HeaderMap,
+    Query(query): Query<SearchQuery>,
+) -> ApiResult<Json<Vec<netdisk_ports::NodeView>>>
+where
+    R: DriveRepo + 'static,
+    O: ObjectStore,
+    C: CapabilityPort,
+{
+    let actor = current_actor(&state, &headers).await?;
+    Ok(Json(
+        state
+            .service
+            .search_nodes(&actor, &query.q, query.limit.unwrap_or(50))
             .await
             .map_err(ApiError)?,
     ))

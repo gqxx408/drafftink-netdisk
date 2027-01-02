@@ -623,6 +623,37 @@ impl DriveRepo for PgRepo {
         rows.iter().map(node_from_row).collect()
     }
 
+    async fn search_nodes(
+        &self,
+        school_id: &str,
+        owner_id: Option<&str>,
+        query: &str,
+        limit: i64,
+    ) -> NetResult<Vec<NodeRecord>> {
+        // 名称模糊匹配；通配符转义避免用户输入注入 LIKE 模式。
+        let escaped = query
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        let pattern = format!("%{escaped}%");
+        let sql = format!(
+            "SELECT {NODE_COLUMNS} FROM drive_node
+             WHERE school_id=$1 AND deleted_at IS NULL
+               AND ($2::TEXT IS NULL OR owner_id=$2)
+               AND name ILIKE $3 ESCAPE '\\'
+             ORDER BY updated_at DESC, id LIMIT $4"
+        );
+        let rows = sqlx::query(&sql)
+            .bind(school_id)
+            .bind(owner_id)
+            .bind(pattern)
+            .bind(limit)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|_| NetError::Storage)?;
+        rows.iter().map(node_from_row).collect()
+    }
+
     async fn insert_node(&self, node: &NodeRecord) -> NetResult<()> {
         sqlx::query(
             "INSERT INTO drive_node

@@ -323,6 +323,17 @@ async fn cached_nodes(
 }
 
 #[tauri::command]
+async fn search_nodes(
+    state: State<'_, AppState>,
+    query: String,
+    limit: Option<i64>,
+) -> Result<Vec<NodeView>, CommandError> {
+    Ok(runtime(&state)?
+        .search_nodes(&query, limit.unwrap_or(50))
+        .await?)
+}
+
+#[tauri::command]
 async fn list_local_files(state: State<'_, AppState>) -> Result<Vec<String>, CommandError> {
     let paths = &state.paths.upload_root;
     let mut out = Vec::new();
@@ -532,6 +543,7 @@ pub fn run() {
             configure,
             list_nodes,
             cached_nodes,
+            search_nodes,
             list_local_files,
             pick_upload_files,
             save_download_target,

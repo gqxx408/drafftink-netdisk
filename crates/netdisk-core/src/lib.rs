@@ -986,6 +986,45 @@ where
         Ok(result)
     }
 
+    /// 全库文件名搜索。按主体可见性过滤（管理员/教务全校，其余仅本人）；
+    /// 按设计文档红线，L3+ 文件不进搜索结果（索引与正文均不含敏感项），目录名同样不参与。
+    pub async fn search_nodes(
+        &self,
+        actor: &Actor,
+        query: &str,
+        limit: i64,
+    ) -> NetResult<Vec<NodeView>> {
+        assert_school_scope(actor, &actor.scope.school_id)?;
+        let query = query.trim();
+        if query.is_empty() {
+            return Ok(Vec::new());
+        }
+        let owner = visible_owner(actor).map(str::to_owned);
+        let nodes = self
+            .repo
+            .search_nodes(
+                &actor.scope.school_id,
+                owner.as_deref(),
+                query,
+                limit.clamp(1, 200),
+            )
+            .await?;
+        let mut result = Vec::new();
+        for node in nodes {
+            let Some(file_id) = node.file_id.as_deref() else {
+                continue;
+            };
+            let Some(file) = self.repo.get_file(&actor.scope.school_id, file_id).await? else {
+                continue;
+            };
+            if file.sensitivity.requires_encryption() {
+                continue;
+            }
+            result.push(Self::to_node_view(&node, Some(file)));
+        }
+        Ok(result)
+    }
+
     pub async fn mutate_node(
         &self,
         actor: &Actor,
